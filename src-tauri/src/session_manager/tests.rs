@@ -606,10 +606,15 @@
         Some("deepseek".to_string()),
         Some(false),
         Some(false),
+        Some("data:image/png;base64,iVBORw0KGgo=".to_string()),
       )
       .await
       .expect("create api agent");
     assert_eq!(api_snap.external_agents.len(), 1);
+    assert_eq!(
+      api_snap.external_agents[0].avatar_url.as_deref(),
+      Some("data:image/png;base64,iVBORw0KGgo=")
+    );
     let api_key = api_snap.external_agents[0].account_key();
 
     let cli_snap = mgr
@@ -626,10 +631,15 @@
         None,
         None,
         None,
+        Some("https://example.com/cli.png".to_string()),
       )
       .await
       .expect("create cli agent");
     assert_eq!(cli_snap.external_agents.len(), 2);
+    assert_eq!(
+      cli_snap.external_agents[1].avatar_url.as_deref(),
+      Some("https://example.com/cli.png")
+    );
     let cli_key = cli_snap.external_agents[1].account_key();
 
     let k3 = AccountKey {

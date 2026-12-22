@@ -1124,6 +1124,7 @@ impl SessionManager {
     provider_preset: Option<String>,
     supports_vision: Option<bool>,
     enable_computer_use: Option<bool>,
+    avatar_url: Option<String>,
   ) -> Result<ManagerSnapshot, String> {
     let mut locked = self.inner.lock().await;
     let existing_pos = id
@@ -1145,6 +1146,7 @@ impl SessionManager {
       provider_preset.as_deref().unwrap_or(""),
       supports_vision.unwrap_or(false),
       enable_computer_use.unwrap_or(false),
+      avatar_url.as_deref(),
       created_at,
     )?;
 

@@ -977,6 +977,9 @@ impl SessionManager {
               .host_device_name
               .map(|s| s.trim().to_string())
               .filter(|s| !s.is_empty()),
+            avatar_url: crate::storage::normalize_external_agent_avatar_url(ext.avatar_url.as_deref())
+              .ok()
+              .flatten(),
           }
         } else {
           let Ok(mut norm) = group_transport::normalize_external_agent_input(
@@ -992,6 +995,7 @@ impl SessionManager {
             &ext.provider_preset,
             ext.supports_vision,
             ext.enable_computer_use,
+            ext.avatar_url.as_deref(),
             Some(ext.created_at_ms),
           ) else {
             continue;
@@ -1044,9 +1048,16 @@ impl SessionManager {
               existing.enable_computer_use = validated.enable_computer_use;
               changed_ext = true;
             }
+            if existing.avatar_url != validated.avatar_url {
+              existing.avatar_url = validated.avatar_url.clone();
+              changed_ext = true;
+            }
             if changed_ext {
               merged_external_agents += 1;
             }
+          } else if existing.avatar_url.is_none() && validated.avatar_url.is_some() {
+            existing.avatar_url = validated.avatar_url;
+            merged_external_agents += 1;
           }
         } else {
           locked.store.external_agents.push(validated);

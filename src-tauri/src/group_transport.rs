@@ -41,6 +41,7 @@ pub fn normalize_external_agent_input(
   provider_preset: &str,
   supports_vision: bool,
   enable_computer_use: bool,
+  avatar_url: Option<&str>,
   created_at_ms: Option<u64>,
 ) -> Result<ExternalAgentRecord, String> {
   let clean_id = match id.map(str::trim).filter(|s| !s.is_empty()) {
@@ -51,6 +52,7 @@ pub fn normalize_external_agent_input(
   if clean_name.is_empty() {
     return Err("成员名称不能为空".to_string());
   }
+  let clean_avatar_url = crate::storage::normalize_external_agent_avatar_url(avatar_url)?;
 
   match kind {
     ExternalAgentKind::OpenaiApi => {
@@ -93,6 +95,7 @@ pub fn normalize_external_agent_input(
         enable_computer_use,
         host_device_id: None,
         host_device_name: None,
+        avatar_url: clean_avatar_url,
       })
     }
     ExternalAgentKind::LocalCli => {
@@ -132,6 +135,7 @@ pub fn normalize_external_agent_input(
         enable_computer_use: false,
         host_device_id: None,
         host_device_name: None,
+        avatar_url: clean_avatar_url,
       })
     }
   }
@@ -1553,6 +1557,7 @@ mod tests {
       false,
       false,
       None,
+      None,
     );
     assert!(bad_url.is_err());
 
@@ -1569,12 +1574,14 @@ mod tests {
       "ollama",
       true,
       true,
+      Some("data:image/png;base64,iVBORw0KGgo="),
       None,
     )
     .expect("localhost http should succeed");
     assert_eq!(local_ok.base_url, "http://127.0.0.1:11434/v1");
     assert!(local_ok.supports_vision);
     assert!(local_ok.enable_computer_use);
+    assert_eq!(local_ok.avatar_url.as_deref(), Some("data:image/png;base64,iVBORw0KGgo="));
     assert_eq!(
       super::build_openai_models_endpoint(&local_ok.base_url).unwrap(),
       "http://127.0.0.1:11434/v1/models"
@@ -1597,11 +1604,49 @@ mod tests {
       "",
       false,
       false,
+      Some("https://example.com/cli-avatar.png"),
       None,
     )
     .expect("cli agent should succeed");
     assert_eq!(cli_ok.command, "claude");
     assert_eq!(cli_ok.account_key().provider_id.as_str(), "cli");
+    assert_eq!(cli_ok.avatar_url.as_deref(), Some("https://example.com/cli-avatar.png"));
+
+    let bad_svg_avatar = normalize_external_agent_input(
+      None,
+      ExternalAgentKind::LocalCli,
+      "BadAvatar",
+      "",
+      "",
+      "",
+      "claude",
+      vec![],
+      None,
+      "",
+      false,
+      false,
+      Some("data:image/svg+xml;base64,PHN2Zz48L3N2Zz4="),
+      None,
+    );
+    assert!(bad_svg_avatar.is_err());
+
+    let bad_js_avatar = normalize_external_agent_input(
+      None,
+      ExternalAgentKind::LocalCli,
+      "BadJsAvatar",
+      "",
+      "",
+      "",
+      "claude",
+      vec![],
+      None,
+      "",
+      false,
+      false,
+      Some("javascript:alert(1)"),
+      None,
+    );
+    assert!(bad_js_avatar.is_err());
   }
 
   #[cfg(desktop)]

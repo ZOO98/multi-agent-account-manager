@@ -491,6 +491,7 @@ type ModalMode =
       modelDraft: string;
       providerPresetDraft: string;
       supportsVisionDraft: boolean;
+      avatarUrlDraft: string;
       fetchedModels: string[];
       fetchingModels?: boolean;
       cuEnabledDraft: boolean;
@@ -543,6 +544,7 @@ type ModalMode =
       providerPresetDraft: string;
       supportsVisionDraft: boolean;
       enableComputerUseDraft: boolean;
+      avatarUrlDraft: string;
       fetchedModels: string[];
       fetchingModels?: boolean;
       error?: string;
@@ -4330,7 +4332,7 @@ function renderGroupAvatarGrid(
   const cells = members
     .map((m) => {
       const meta = resolveMemberMeta(state, m);
-      const avUrl = resolveAccountAvatarUrl(meta.acc);
+      const avUrl = resolveAccountAvatarUrl(meta.acc) ?? meta.ext?.avatarUrl ?? undefined;
       if (avUrl) {
         return `<span class="wx-gg-cell"><img src="${escapeHtml(avUrl)}" alt="" /></span>`;
       }
@@ -6412,11 +6414,14 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
       activityMs,
       html: `
         <div class="wx-chat-row ${active ? "active" : ""} ${pinned ? "pinned" : ""}" data-desktop-ext-id="${escapeHtml(ext.id)}" data-chat-entry-id="${escapeHtml(id)}" data-chat-pinned="${pinned ? "1" : "0"}" ${canDragChatRow(pinned) ? `draggable="true"` : ""}>
-          <div class="wx-chat-avatar wx-ext-avatar">
-            <span>${escapeHtml(Array.from(ext.name.trim())[0] || "A")}</span>
+          ${(() => {
+            const { hasPhoto, inner } = renderExternalAgentAvatarInner(ext);
+            return `<div class="wx-chat-avatar wx-ext-avatar ${hasPhoto ? "has-photo" : ""}">
+            ${inner}
             ${active ? `<span class="wx-online-pip"></span>` : ""}
             ${renderUnreadBadgeHtml(unread)}
-          </div>
+          </div>`;
+          })()}
           <div class="wx-chat-body">
             <div class="wx-chat-top">
               <span class="wx-chat-name">${escapeHtml(ext.name)}</span>
@@ -6650,10 +6655,13 @@ function renderDesktopContactsTab(
                           state.activeAccount?.uuid === e.id;
                         return `
                           <div class="wx-contact-row ${active ? "active" : ""}" data-desktop-ext-id="${escapeHtml(e.id)}">
-                            <div class="wx-contact-avatar wx-ext-avatar">
-                              <span>${escapeHtml(Array.from(e.name.trim())[0] || "A")}</span>
+                            ${(() => {
+                              const { hasPhoto, inner } = renderExternalAgentAvatarInner(e);
+                              return `<div class="wx-contact-avatar wx-ext-avatar ${hasPhoto ? "has-photo" : ""}">
+                              ${inner}
                               ${active ? `<span class="wx-online-pip"></span>` : ""}
-                            </div>
+                            </div>`;
+                            })()}
                             <div class="wx-contact-meta">
                               <div class="wx-contact-name-row">
                                 <span class="wx-contact-name">${escapeHtml(e.name)}</span>
@@ -7106,7 +7114,7 @@ function renderDesktopDetailDrawer(
                 return `
                   <button class="wx-drawer-grid-item" ${memberAttr} title="${escapeHtml(`${meta.alias} (${meta.providerShort})${role ? ` · ${role}` : ""}`)}" type="button">
                     ${(() => {
-                      const av = resolveAccountAvatarUrl(accRec);
+                      const av = resolveAccountAvatarUrl(accRec) ?? meta.ext?.avatarUrl ?? undefined;
                       return `<span class="wx-drawer-grid-avatar ${av ? "has-photo" : ""}">
                       ${av ? `<img src="${escapeHtml(av)}" alt="" class="wx-avatar-img" data-avatar-fallback="${escapeHtml(ch.toUpperCase())}" />` : `<span>${escapeHtml(ch.toUpperCase())}</span>`}
                       ${mPresence ? renderPresencePip(mPresence) : ""}
@@ -7154,6 +7162,7 @@ function renderDesktopDetailDrawer(
         <div class="wx-drawer-body">
           <div class="wx-drawer-card">
             <div class="wx-drawer-title-row">
+              ${renderMemberAvatarNode(state, undefined, ext.name, "mini", ext.kind, ext.avatarUrl)}
               <span class="wx-drawer-name">${escapeHtml(ext.name)}</span>
               <span class="wx-brand-tag ext">${ext.kind === "openai_api" ? "OpenAI API" : t("本地 CLI")}</span>
             </div>
@@ -8231,16 +8240,138 @@ function resolveAccountAvatarUrl(
   return undefined;
 }
 
+function renderExternalAgentAvatarInner(ext: ExternalAgentRecord): {
+  hasPhoto: boolean;
+  inner: string;
+} {
+  const initial = Array.from(ext.name.trim())[0] || "A";
+  const av = ext.avatarUrl?.trim();
+  if (av) {
+    return {
+      hasPhoto: true,
+      inner: `<img src="${escapeHtml(av)}" alt="" class="wx-avatar-img" draggable="false" data-avatar-fallback="${escapeHtml(initial)}" />`,
+    };
+  }
+  return {
+    hasPhoto: false,
+    inner: `<span>${escapeHtml(initial)}</span>`,
+  };
+}
+
+function readImageFileAsAvatarDataUrl(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const mime = (file.type || "").toLowerCase();
+    if (!mime.startsWith("image/") || mime.includes("svg")) {
+      reject(new Error(t("仅支持 PNG / JPG / WebP / GIF 格式图片")));
+      return;
+    }
+    if (file.size > 15 * 1024 * 1024) {
+      reject(new Error(t("图片文件不能超过 15MB")));
+      return;
+    }
+    // Keep small animated GIFs intact as base64 directly
+    if (mime === "image/gif" && file.size <= 350 * 1024) {
+      const reader = new FileReader();
+      reader.onload = () => {
+        if (typeof reader.result === "string") resolve(reader.result);
+        else reject(new Error(t("读取头像图片失败")));
+      };
+      reader.onerror = () => reject(new Error(t("读取头像图片失败")));
+      reader.readAsDataURL(file);
+      return;
+    }
+    const objUrl = URL.createObjectURL(file);
+    const img = new Image();
+    img.onload = () => {
+      try {
+        const size = 192;
+        const canvas = document.createElement("canvas");
+        canvas.width = size;
+        canvas.height = size;
+        const ctx = canvas.getContext("2d");
+        if (!ctx) {
+          URL.revokeObjectURL(objUrl);
+          reject(new Error(t("浏览器不支持图片裁剪")));
+          return;
+        }
+        const side = Math.min(img.naturalWidth || img.width, img.naturalHeight || img.height);
+        const sx = Math.max(0, Math.floor(((img.naturalWidth || img.width) - side) / 2));
+        const sy = Math.max(0, Math.floor(((img.naturalHeight || img.height) - side) / 2));
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = "high";
+        ctx.drawImage(img, sx, sy, side, side, 0, 0, size, size);
+        URL.revokeObjectURL(objUrl);
+        let out = canvas.toDataURL("image/webp", 0.86);
+        if (!out.startsWith("data:image/webp;base64,")) {
+          out = canvas.toDataURL("image/png");
+        }
+        if (out.length > 480 * 1024) {
+          out = canvas.toDataURL("image/jpeg", 0.82);
+        }
+        if (out.length > 500 * 1024) {
+          reject(new Error(t("头像图片压缩后仍过大，请更换图片")));
+          return;
+        }
+        resolve(out);
+      } catch (err) {
+        URL.revokeObjectURL(objUrl);
+        reject(err);
+      }
+    };
+    img.onerror = () => {
+      URL.revokeObjectURL(objUrl);
+      reject(new Error(t("无法解析该图片文件")));
+    };
+    img.src = objUrl;
+  });
+}
+
+function renderExternalAvatarPickerHtml(
+  state: ManagerSnapshot,
+  opts: {
+    prefix: "ext-agent" | "brain";
+    kind: ExternalAgentKind;
+    previewName: string;
+    avatarUrl: string;
+    saving: boolean;
+  }
+): string {
+  const cleanUrl = opts.avatarUrl.trim();
+  const isDataUrl = cleanUrl.toLowerCase().startsWith("data:");
+  const p = opts.prefix;
+  return `
+    <div class="ext-avatar-picker-row">
+      <button id="${p}-avatar-preview-btn" class="ext-avatar-preview-btn" type="button" title="${tHtml("点击上传头像图片")}" ${opts.saving ? "disabled" : ""}>
+        ${renderMemberAvatarNode(state, undefined, opts.previewName || (opts.kind === "openai_api" ? "API" : "CLI"), "ext-avatar-preview", opts.kind, cleanUrl || null)}
+      </button>
+      <div class="ext-avatar-picker-controls">
+        <div class="ext-avatar-picker-actions">
+          <button id="${p}-avatar-upload-btn" class="mini-btn" type="button" ${opts.saving ? "disabled" : ""}>${tHtml("上传头像")}</button>
+          ${cleanUrl ? `<button id="${p}-avatar-clear-btn" class="mini-btn danger-text" type="button" ${opts.saving ? "disabled" : ""}>${tHtml("清除头像")}</button>` : ""}
+          <span class="ext-avatar-hint">${isDataUrl ? tHtml("已上传本地图片") : tHtml("支持 PNG / JPG / WebP / GIF")}</span>
+          <input id="${p}-avatar-file-input" type="file" accept="image/png,image/jpeg,image/webp,image/gif" hidden />
+        </div>
+        <input id="${p}-avatar-url-input" class="modal-input ext-avatar-url-input" maxlength="2048" placeholder="${isDataUrl ? tHtml("已使用本地头像，可点击上方重新上传或粘贴 https:// 链接替换") : tHtml("或直接粘贴头像图片链接（选填，https://...）")}" value="${isDataUrl ? "" : escapeHtml(cleanUrl)}" ${opts.saving ? "disabled" : ""} />
+      </div>
+    </div>
+  `;
+}
+
 function renderMemberAvatarNode(
   _state: ManagerSnapshot,
   acc: AccountRecord | undefined,
   fallbackName: string,
   extraClass = "",
-  externalKind?: ExternalAgentKind
+  externalKind?: ExternalAgentKind,
+  externalAvatarUrl?: string | null
 ): string {
   if (externalKind) {
     const extCls = externalKind === "openai_api" ? "ext-api" : "ext-cli";
     const badge = externalKind === "openai_api" ? "API" : "CLI";
+    const cleanAv = externalAvatarUrl?.trim();
+    if (cleanAv) {
+      return `<div class="avatar ${extCls} has-photo ${escapeHtml(extraClass)}"><img src="${escapeHtml(cleanAv)}" class="avatar-photo" alt="" draggable="false" data-avatar-fallback="${badge}" /></div>`;
+    }
     return `<div class="avatar ${extCls} ${escapeHtml(extraClass)}">${badge}</div>`;
   }
   const avUrl = resolveAccountAvatarUrl(acc);
@@ -11808,7 +11939,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                       ${saving ? "disabled" : ""}
                     >
                       <span class="group-check-box">${checked ? "✓" : ""}</span>
-                      ${renderMemberAvatarNode(state, undefined, ext.name, "mini", ext.kind)}
+                      ${renderMemberAvatarNode(state, undefined, ext.name, "mini", ext.kind, ext.avatarUrl)}
                       <span class="group-option-meta">
                         <span class="group-option-name">${escapeHtml(ext.name)}</span>
                         <span class="group-option-sub">${escapeHtml(sub)}</span>
@@ -11975,7 +12106,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           return `
             <div class="role-row">
               <div class="role-member-meta">
-                ${renderMemberAvatarNode(state, meta.acc, meta.alias, "mini", meta.ext?.kind)}
+                ${renderMemberAvatarNode(state, meta.acc, meta.alias, "mini", meta.ext?.kind, meta.ext?.avatarUrl)}
                 <span class="role-member-name">${escapeHtml(meta.alias)}</span>
                 <span class="group-provider-tag">${escapeHtml(meta.providerShort)}</span>
               </div>
@@ -12308,6 +12439,16 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
       <div class="skill-presets-row">
         <span class="skill-presets-label">${tHtml("快速填充：")}</span>
         ${presetsHtml}
+      </div>
+      <div class="setting-field">
+        <label class="modal-desc">${tHtml("自定义头像")}</label>
+        ${renderExternalAvatarPickerHtml(state, {
+          prefix: "brain",
+          kind: "openai_api",
+          previewName: bModal.nameDraft || t("内置大脑"),
+          avatarUrl: bModal.avatarUrlDraft,
+          saving,
+        })}
       </div>
       <div class="setting-field">
         <label class="modal-desc" for="brain-name-input">${tHtml("显示名称")}</label>
@@ -12796,7 +12937,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
               return `
                 <div class="ext-agent-card">
                   <div class="ext-agent-main">
-                    ${renderMemberAvatarNode(state, undefined, ext.name, "mini", ext.kind)}
+                    ${renderMemberAvatarNode(state, undefined, ext.name, "mini", ext.kind, ext.avatarUrl)}
                     <div class="ext-agent-meta">
                       <div class="ext-agent-name">${escapeHtml(ext.name)} ${badges}</div>
                       <div class="ext-agent-sub">${escapeHtml(desc)}</div>
@@ -12877,6 +13018,13 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
               </div>
             </div>
             <input id="ext-agent-name-input" class="modal-input" maxlength="40" placeholder="${tHtml("群聊显示名称（如：GPT-4o / Claude-Code / DeepSeek）")}" value="${escapeHtml(eModal.nameDraft)}" ${saving ? "disabled" : ""} />
+            ${renderExternalAvatarPickerHtml(state, {
+              prefix: "ext-agent",
+              kind: eModal.formKind,
+              previewName: eModal.nameDraft,
+              avatarUrl: eModal.avatarUrlDraft,
+              saving,
+            })}
             ${fieldsHtml}
             <div class="skill-editor-actions">
               ${eModal.editingId ? `<button id="ext-agent-cancel-edit-btn" class="mini-btn" type="button" ${saving ? "disabled" : ""}>${tHtml("取消编辑")}</button>` : ""}
@@ -14576,10 +14724,13 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
       activityMs,
       html: `
         <div class="wx-chat-row wx-mob-chat-row ${pinned ? "pinned" : ""}" data-mobile-ext-chat-id="${escapeHtml(ext.id)}" data-chat-entry-id="${escapeHtml(id)}" data-chat-pinned="${pinned ? "1" : "0"}">
-          <div class="wx-chat-avatar wx-ext-avatar">
-            <span>${escapeHtml(Array.from(ext.name.trim())[0] || "A")}</span>
+          ${(() => {
+            const { hasPhoto, inner } = renderExternalAgentAvatarInner(ext);
+            return `<div class="wx-chat-avatar wx-ext-avatar ${hasPhoto ? "has-photo" : ""}">
+            ${inner}
             ${renderUnreadBadgeHtml(unread)}
-          </div>
+          </div>`;
+          })()}
           <div class="wx-chat-body">
             <div class="wx-chat-top">
               <span class="wx-chat-name">${escapeHtml(ext.name)}</span>
@@ -14723,7 +14874,8 @@ function renderMobileContactsTab(state: ManagerSnapshot): string {
                               meta.acc,
                               meta.alias || t("成员"),
                               "group-mini-avatar",
-                              meta.ext?.kind
+                              meta.ext?.kind,
+                              meta.ext?.avatarUrl
                             );
                           })
                           .join("");
@@ -14854,7 +15006,7 @@ function renderMobileContactsTab(state: ManagerSnapshot): string {
                           .map(
                             (ext) => `
                             <div class="im-chat-row qq-ext-item" data-mobile-ext-chat-id="${escapeHtml(ext.id)}">
-                              <div class="avatar-wrap">${renderMemberAvatarNode(state, undefined, ext.name, "", ext.kind)}</div>
+                              <div class="avatar-wrap">${renderMemberAvatarNode(state, undefined, ext.name, "", ext.kind, ext.avatarUrl)}</div>
                               <div class="im-chat-main">
                                 <div class="im-chat-top">
                                   <span class="im-chat-name">${escapeHtml(ext.name)}</span>
@@ -15927,7 +16079,7 @@ function renderExternalDirectStageCard(
           ? `<div class="wx-limit-banner warn">${tHtml("目标电脑「{0}」未开启「允许远程控制」，请在电脑端 内置大脑 → 电脑控制 中勾选。", escapeHtml(remoteSt.hostName))}</div>`
           : ""
     : "";
-  const avatarHtml = renderMemberAvatarNode(state, undefined, ext.name, "mini", ext.kind);
+  const avatarHtml = renderMemberAvatarNode(state, undefined, ext.name, "mini", ext.kind, ext.avatarUrl);
   return renderDirectChatShell(state, {
     providerId: pid,
     uuid: ext.id,
@@ -16755,6 +16907,7 @@ async function openBrainModal(initialTab: "model" | "computer" | "mcp" | "gatewa
     modelDraft: brain?.model ?? "",
     providerPresetDraft: brain?.providerPreset ?? "",
     supportsVisionDraft: brain ? Boolean(brain.supportsVision) : true,
+    avatarUrlDraft: brain?.avatarUrl ?? "",
     fetchedModels: [],
     cuEnabledDraft: Boolean(cu?.enabled),
     cuApprovalModeDraft: cu?.approvalMode ?? "auto_gui_ask_shell",
@@ -16839,6 +16992,7 @@ async function openExternalAgentsModal(editAgent?: ExternalAgentRecord): Promise
     providerPresetDraft: editAgent?.providerPreset ?? "",
     supportsVisionDraft: Boolean(editAgent?.supportsVision),
     enableComputerUseDraft: Boolean(editAgent?.enableComputerUse),
+    avatarUrlDraft: editAgent?.avatarUrl ?? "",
     fetchedModels: [],
   };
   await setModal(targetModal);
@@ -17850,7 +18004,7 @@ function renderGroupMessagesHtml(
               ${timeDividerHtml}
               <div class="group-msg assistant" data-msg-id="${escapeHtml(msg.id)}">
                 <button class="group-msg-avatar-btn" type="button" title="${meta?.isExternal ? t("点击编辑「{0}」配置", escapeHtml(senderDisplayName)) : t("点击切换到「{0}」原生会话页", escapeHtml(senderDisplayName))}" ${jumpAttrs}>
-                  ${renderMemberAvatarNode(state, meta?.acc, senderDisplayName, "", meta?.ext?.kind)}
+                  ${renderMemberAvatarNode(state, meta?.acc, senderDisplayName, "", meta?.ext?.kind, meta?.ext?.avatarUrl)}
                 </button>
                 <div class="group-msg-col">
                   <div class="group-msg-head">
@@ -28109,6 +28263,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       modal.modelDraft = found.model;
       modal.providerPresetDraft = found.providerPreset ?? "";
       modal.supportsVisionDraft = Boolean(found.supportsVision);
+      modal.avatarUrlDraft = found.avatarUrl ?? "";
     } else {
       modal.nameDraft = t("本机内置大脑");
       modal.baseUrlDraft = "";
@@ -28116,6 +28271,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       modal.modelDraft = "";
       modal.providerPresetDraft = "";
       modal.supportsVisionDraft = true;
+      modal.avatarUrlDraft = "";
     }
     modal.fetchedModels = [];
     modal.error = undefined;
@@ -28228,6 +28384,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           providerPreset: cur.providerPresetDraft || null,
           supportsVision: cur.supportsVisionDraft,
           enableComputerUse: isDesktop ? cur.cuEnabledDraft : false,
+          avatarUrl: cur.avatarUrlDraft.trim() || null,
         });
         if (!saved) return;
       }
@@ -28909,6 +29066,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       modal.providerPresetDraft = ext.providerPreset ?? "";
       modal.supportsVisionDraft = Boolean(ext.supportsVision);
       modal.enableComputerUseDraft = Boolean(ext.enableComputerUse);
+      modal.avatarUrlDraft = ext.avatarUrl ?? "";
       modal.fetchedModels = [];
       modal.error = undefined;
       render();
@@ -28935,6 +29093,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           currentModal.commandDraft = "";
           currentModal.argsDraft = "";
           currentModal.workdirDraft = "";
+          currentModal.avatarUrlDraft = "";
         }
       } finally {
         currentModal.saving = false;
@@ -28953,9 +29112,81 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     modal.commandDraft = "";
     modal.argsDraft = "";
     modal.workdirDraft = "";
+    modal.avatarUrlDraft = "";
     modal.error = undefined;
     render();
   });
+
+  const bindAvatarPicker = (prefix: "ext-agent" | "brain") => {
+    const fileInput = document.querySelector<HTMLInputElement>(`#${prefix}-avatar-file-input`);
+    const triggerUpload = () => {
+      if (prefix === "ext-agent" && (modal.kind !== "external-agents" || modal.saving)) return;
+      if (prefix === "brain" && (modal.kind !== "brain" || modal.saving)) return;
+      fileInput?.click();
+    };
+    document.querySelector(`#${prefix}-avatar-upload-btn`)?.addEventListener("click", triggerUpload);
+    document.querySelector(`#${prefix}-avatar-preview-btn`)?.addEventListener("click", triggerUpload);
+    fileInput?.addEventListener("change", async () => {
+      const pickedFile = fileInput.files?.[0];
+      fileInput.value = "";
+      if (!pickedFile) return;
+      const cur = modal;
+      if (prefix === "ext-agent" && cur.kind !== "external-agents") return;
+      if (prefix === "brain" && cur.kind !== "brain") return;
+      try {
+        const dataUrl = await readImageFileAsAvatarDataUrl(pickedFile);
+        if (modal !== cur) return;
+        if (cur.kind === "external-agents" || cur.kind === "brain") {
+          cur.avatarUrlDraft = dataUrl;
+          cur.error = undefined;
+          rerenderPreservingScroll();
+        }
+      } catch (err) {
+        if (modal !== cur) return;
+        if (cur.kind === "external-agents" || cur.kind === "brain") {
+          cur.error = err instanceof Error ? err.message : String(err);
+          rerenderPreservingScroll();
+        }
+      }
+    });
+    document.querySelector(`#${prefix}-avatar-clear-btn`)?.addEventListener("click", () => {
+      if (prefix === "ext-agent" && modal.kind === "external-agents" && !modal.saving) {
+        modal.avatarUrlDraft = "";
+        modal.error = undefined;
+        rerenderPreservingScroll();
+      } else if (prefix === "brain" && modal.kind === "brain" && !modal.saving) {
+        modal.avatarUrlDraft = "";
+        modal.error = undefined;
+        rerenderPreservingScroll();
+      }
+    });
+    document.querySelector<HTMLInputElement>(`#${prefix}-avatar-url-input`)?.addEventListener("input", (ev) => {
+      const val = (ev.currentTarget as HTMLInputElement).value.trim();
+      if (prefix === "ext-agent" && modal.kind === "external-agents") {
+        modal.avatarUrlDraft = val;
+        if (modal.error) {
+          modal.error = undefined;
+          document.querySelector("#modal-error-box")?.remove();
+        }
+      } else if (prefix === "brain" && modal.kind === "brain") {
+        modal.avatarUrlDraft = val;
+        if (modal.error) {
+          modal.error = undefined;
+          document.querySelector("#modal-error-box")?.remove();
+        }
+      }
+    });
+    document.querySelector<HTMLInputElement>(`#${prefix}-avatar-url-input`)?.addEventListener("change", () => {
+      if (
+        (prefix === "ext-agent" && modal.kind === "external-agents") ||
+        (prefix === "brain" && modal.kind === "brain")
+      ) {
+        rerenderPreservingScroll();
+      }
+    });
+  };
+  bindAvatarPicker("ext-agent");
+  bindAvatarPicker("brain");
 
   document
     .querySelector<HTMLInputElement>("#modal-lightweight-toggle")
@@ -29008,6 +29239,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         providerPreset: currentModal.providerPresetDraft || null,
         supportsVision: currentModal.supportsVisionDraft,
         enableComputerUse: currentModal.enableComputerUseDraft,
+        avatarUrl: currentModal.avatarUrlDraft.trim() || null,
       });
       if (saved && modal === currentModal) {
         currentModal.editingId = null;
@@ -29021,6 +29253,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         currentModal.providerPresetDraft = "";
         currentModal.supportsVisionDraft = false;
         currentModal.enableComputerUseDraft = false;
+        currentModal.avatarUrlDraft = "";
         currentModal.fetchedModels = [];
       }
     } finally {
@@ -30278,6 +30511,7 @@ function groupModalVisualSignature(s: ManagerSnapshot): string {
       e.name,
       e.model,
       e.command,
+      e.avatarUrl ?? null,
     ]),
     groupChats: s.groupChats.map((g) => [
       g.id,

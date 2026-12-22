@@ -1250,6 +1250,39 @@ pub struct ExternalAgentRecord {
   pub host_device_id: Option<String>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub host_device_name: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub avatar_url: Option<String>,
+}
+
+pub const MAX_EXTERNAL_AGENT_AVATAR_DATA_URL_BYTES: usize = 512 * 1024;
+
+pub fn normalize_external_agent_avatar_url(raw: Option<&str>) -> Result<Option<String>, String> {
+  let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+    return Ok(None);
+  };
+  let lower = trimmed.to_ascii_lowercase();
+  if lower.starts_with("data:") {
+    let allowed = lower.starts_with("data:image/png;base64,")
+      || lower.starts_with("data:image/jpeg;base64,")
+      || lower.starts_with("data:image/jpg;base64,")
+      || lower.starts_with("data:image/webp;base64,")
+      || lower.starts_with("data:image/gif;base64,");
+    if !allowed {
+      return Err("头像图片仅支持 PNG / JPG / WebP / GIF 格式".to_string());
+    }
+    if trimmed.len() > MAX_EXTERNAL_AGENT_AVATAR_DATA_URL_BYTES {
+      return Err("头像图片体积过大，请选择更小的图片".to_string());
+    }
+    return Ok(Some(trimmed.to_string()));
+  }
+  if trimmed.len() > 2048 {
+    return Err("头像链接长度不能超过 2048 个字符".to_string());
+  }
+  let parsed = url::Url::parse(trimmed).map_err(|_| "头像链接格式无效，仅支持 https:// 或本地上传图片".to_string())?;
+  if !matches!(parsed.scheme(), "https" | "http") || parsed.host_str().is_none() {
+    return Err("头像链接仅支持 http:// 或 https:// 地址".to_string());
+  }
+  Ok(Some(parsed.to_string()))
 }
 
 impl ExternalAgentRecord {
@@ -2866,6 +2899,11 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToString::to_string);
+      let avatar_url = ext_obj
+        .get("avatarUrl")
+        .or_else(|| ext_obj.get("avatar_url"))
+        .and_then(|v| v.as_str())
+        .and_then(|raw| normalize_external_agent_avatar_url(Some(raw)).ok().flatten());
       external_agents.push(ExternalAgentRecord {
         id: ext_id,
         kind,
@@ -2882,6 +2920,7 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
         enable_computer_use,
         host_device_id,
         host_device_name,
+        avatar_url,
       });
     }
   }
@@ -3936,7 +3975,8 @@ mod tests {
           "name": "DeepSeek-R",
           "baseUrl": "https://api.deepseek.com/v1",
           "apiKey": "sk-test",
-          "model": "deepseek-chat"
+          "model": "deepseek-chat",
+          "avatarUrl": "data:image/png;base64,iVBORw0KGgo="
         },
         {
           "id": "00000000-0000-4000-8000-000000000052",
@@ -3944,7 +3984,8 @@ mod tests {
           "name": "ClaudeCLI",
           "command": "claude",
           "args": ["-p"],
-          "workdir": "/tmp"
+          "workdir": "/tmp",
+          "avatarUrl": "https://example.com/cli.png"
         },
         {
           "id": "invalid-id",

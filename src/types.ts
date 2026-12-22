@@ -571,6 +571,7 @@ export interface ExternalAgentRecord {
   enableComputerUse?: boolean;
   hostDeviceId?: string | null;
   hostDeviceName?: string | null;
+  avatarUrl?: string | null;
 }
 
 export interface SiteAdapterConfig {

@@ -5904,6 +5904,61 @@ body,
   gap: 4px;
 }
 
+.ext-avatar-picker-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.ext-avatar-preview-btn {
+  padding: 0;
+  border: 1.5px solid var(--border);
+  border-radius: 10px;
+  background: transparent;
+  cursor: pointer;
+  flex-shrink: 0;
+  overflow: hidden;
+  transition: border-color 0.15s ease, transform 0.15s ease;
+}
+
+.ext-avatar-preview-btn:hover:not(:disabled) {
+  border-color: var(--accent, #3b82f6);
+  transform: scale(1.03);
+}
+
+.ext-avatar-preview-btn .avatar.ext-avatar-preview {
+  width: 44px;
+  height: 44px;
+  border-radius: 8px;
+  font-size: 13px;
+}
+
+.ext-avatar-picker-controls {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ext-avatar-picker-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.ext-avatar-hint {
+  font-size: 11px;
+  color: var(--muted, #64748b);
+}
+
+.ext-avatar-url-input {
+  font-size: 12px;
+  padding-top: 5px;
+  padding-bottom: 5px;
+}
+
 :root[data-theme="dark"] .workflow-mode-btn,
 :root[data-theme="dark"] .workflow-hop-btn,
 :root[data-theme="dark"] .adapter-chip {
