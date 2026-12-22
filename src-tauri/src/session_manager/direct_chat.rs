@@ -4677,6 +4677,14 @@ impl SessionManager {
             .await;
         }
         crate::protocol_client::ProtocolOutcome::FallbackWebView(msg) => {
+          crate::observability::log_event(
+            "WARN",
+            "group",
+            &format!(
+              "member {} resolve_group_approval FallbackWebView: {msg}",
+              member_key.provider_id.as_str()
+            ),
+          );
           mgr
             .update_group_message_state(
               &app_handle,

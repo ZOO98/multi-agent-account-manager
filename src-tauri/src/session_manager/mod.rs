@@ -1546,7 +1546,10 @@ impl SessionManager {
     attachments: &[crate::protocol_client::DirectUploadAttachment],
     progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
     checkpoint: Option<crate::protocol_client::SubmissionCheckpoint<'_, bool>>,
-  ) -> crate::protocol_client::ProtocolOutcome<crate::protocol_client::ProtocolReply> {
+  ) -> (
+    crate::protocol_client::ProtocolOutcome<crate::protocol_client::ProtocolReply>,
+    Option<String>,
+  ) {
     let base_key = base_account_key(key);
     let _in_flight_guard = MuseInFlightGuard::enter(&self.in_flight_protocol_muse, base_key.clone());
     {
@@ -1558,7 +1561,7 @@ impl SessionManager {
       max_rounds: MAX_PROTOCOL_AUTO_APPROVALS,
       pick_decision: &pick_muse_auto_approve_decision,
     };
-    let res = Box::pin(crate::protocol_muse::send_group_session_stream_reply(
+    let res = Box::pin(crate::protocol_muse::send_group_session_stream_reply_with_thread(
       &key.uuid,
       group_title,
       bound_thread_url,

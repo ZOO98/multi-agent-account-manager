@@ -342,6 +342,7 @@ impl SessionManager {
     let mut cue_followup_meta: Option<(Option<String>, Option<String>)> = None;
     let mut dot_followup_meta: Option<crate::protocol_dot::DotFollowupMeta> = None;
     let mut dot_complete = true;
+    let mut muse_resolved_thread_url: Option<String> = None;
     let checkpoint = |unconfirmed: bool| -> futures_util::future::BoxFuture<'_, Result<(), String>> {
       Box::pin(self.store_group_submission(
         group_id, msg_id, None, unconfirmed, unconfirmed.then_some(prompt.as_str()),
@@ -469,7 +470,7 @@ impl SessionManager {
       } else {
         self.cancel_group_muse_watcher(&base_key.uuid, group_id);
         let muse_group_title = format!("叠号群聊 · {group_name}");
-        Box::pin(self.send_muse_group_protocol_with_tracking(
+        let (muse_outcome, resolved_thread_url) = Box::pin(self.send_muse_group_protocol_with_tracking(
           &base_key,
           &muse_group_title,
           bound_thread_url.as_deref(),
@@ -480,7 +481,11 @@ impl SessionManager {
           Some(prog_tx.clone()),
           Some(&checkpoint),
         ))
-        .await
+        .await;
+        if let Some(url) = resolved_thread_url {
+          muse_resolved_thread_url = Some(url);
+        }
+        muse_outcome
       };
       let should_retry_pre_send = proto_attempt == 0
         && matches!(
@@ -518,7 +523,7 @@ impl SessionManager {
       &member_key.provider_id,
       proxy_url.as_ref(),
       &cookie_header,
-      bound_thread_url.as_deref(),
+      muse_resolved_thread_url.as_deref().or(bound_thread_url.as_deref()),
       &self.auto_approve,
       true,
       initial_outcome,
@@ -693,6 +698,11 @@ impl SessionManager {
         Some(Some(clean_text))
       }
       crate::protocol_client::ProtocolOutcome::NeedsAuth(reason) => {
+        if let Some(new_thread_url) = muse_resolved_thread_url {
+          self
+            .save_group_thread_url_binding(app, group_id, member_key, new_thread_url)
+            .await;
+        }
         if member_key.provider_id.is_dot() {
           let _ = self.store_group_submission(group_id, msg_id, None, false, None).await;
         }
@@ -749,6 +759,11 @@ impl SessionManager {
         Some(None)
       }
       crate::protocol_client::ProtocolOutcome::FallbackWebView(reason) => {
+        if let Some(new_thread_url) = muse_resolved_thread_url {
+          self
+            .save_group_thread_url_binding(app, group_id, member_key, new_thread_url)
+            .await;
+        }
         eprintln!(
           "[protocol] {:?} {} -> FallbackWebView: {}",
           member_key.provider_id, member_key.uuid, reason
