@@ -7577,14 +7577,30 @@ function getRemoteHostStatus(
   ext: ExternalAgentRecord
 ):
   | { isRemote: false }
-  | { isRemote: true; allowed: boolean; hostName: string; online: boolean; remoteControlEnabled: boolean } {
+  | {
+      isRemote: true;
+      allowed: boolean;
+      selfHostedRelay: boolean;
+      hostName: string;
+      online: boolean;
+      remoteControlEnabled: boolean;
+    } {
   if (!isRemoteHostedAgent(state, ext)) return { isRemote: false };
-  const allowed = Boolean(state.remoteControlSyncAllowed);
+  const proAllowed = Boolean(state.remoteControlSyncAllowed);
+  const selfHostedRelay =
+    !proAllowed &&
+    state.settings.webdav?.provider === "self_hosted" &&
+    Boolean(state.settings.webdav?.autoSyncEnabled) &&
+    Boolean(state.settings.webdav?.syncRealtimeEnabled) &&
+    Boolean(state.settings.webdav?.url?.trim());
+  const allowed = proAllowed || selfHostedRelay;
   const host = allowed ? (state.remoteHosts ?? []).find((h) => h.deviceId === ext.hostDeviceId) : undefined;
   const online = Boolean(allowed && host && Date.now() - host.lastSeenMs <= 120_000);
-  const remoteControlEnabled = Boolean(allowed && host?.remoteControlEnabled);
+  const remoteControlEnabled = selfHostedRelay
+    ? online
+    : Boolean(proAllowed && host?.remoteControlEnabled);
   const hostName = ext.hostDeviceName || host?.deviceName || t("远程电脑");
-  return { isRemote: true, allowed, hostName, online, remoteControlEnabled };
+  return { isRemote: true, allowed, selfHostedRelay, hostName, online, remoteControlEnabled };
 }
 
 const BRAIN_PROTOCOL_PROVIDERS: ReadonlySet<ProviderId> = new Set([
@@ -16048,23 +16064,29 @@ function renderExternalDirectStageCard(
   const hasBrainKeys = configuredKeys.length > 0 && Boolean(primaryBrainTarget);
   const badgeHtml = remoteSt.isRemote
     ? !remoteSt.allowed
-      ? `<span class="cue-proto-pill offline">💻 ${escapeHtml(remoteSt.hostName)} · ${tHtml("需官方 Pro 同步")}</span>`
-      : `<span class="cue-proto-pill ${remoteSt.online ? (remoteSt.remoteControlEnabled ? "ok" : "warn") : "offline"}">💻 ${escapeHtml(remoteSt.hostName)} · ${
-          remoteSt.online
-            ? remoteSt.remoteControlEnabled
-              ? tHtml("远程控制 · 端到端加密")
-              : tHtml("未开远程权限")
-            : tHtml("目标电脑离线")
-        }</span>`
+      ? `<span class="cue-proto-pill offline">💻 ${escapeHtml(remoteSt.hostName)} · ${tHtml("需开启实时同步")}</span>`
+      : remoteSt.selfHostedRelay
+        ? `<span class="cue-proto-pill ${remoteSt.online ? "ok" : "offline"}">💻 ${escapeHtml(remoteSt.hostName)} · ${
+            remoteSt.online ? tHtml("自建同步在线") : tHtml("目标电脑离线")
+          }</span>`
+        : `<span class="cue-proto-pill ${remoteSt.online ? (remoteSt.remoteControlEnabled ? "ok" : "warn") : "offline"}">💻 ${escapeHtml(remoteSt.hostName)} · ${
+            remoteSt.online
+              ? remoteSt.remoteControlEnabled
+                ? tHtml("远程控制 · 端到端加密")
+                : tHtml("未开远程权限")
+              : tHtml("目标电脑离线")
+          }</span>`
     : hasBrainKeys && primaryBrainTarget
       ? primaryBrainTarget.kind === "account" && primaryBrainTarget.providerId === "muse"
         ? `<span class="cue-proto-pill ok">${tHtml("Muse 旁聊 · 独立会话")}</span>`
         : `<span class="cue-proto-pill ok">${tHtml("内置大脑 · 协议直连")}</span>`
       : `<span class="cue-proto-pill ok">${ext.kind === "openai_api" ? t("OpenAI API 直连") : t("本地 CLI 直连")}</span>`;
   const subLabel = remoteSt.isRemote
-    ? remoteSt.allowed
-      ? t("通过官方 Pro 端到端加密通道远程控制 {0}", remoteSt.hostName)
-      : t("跨设备远程控制电脑仅限官方 Pro 同步服务")
+    ? remoteSt.selfHostedRelay
+      ? t("通过自建端到端加密同步由 {0} 代跑执行", remoteSt.hostName)
+      : remoteSt.allowed
+        ? t("通过官方 Pro 端到端加密通道远程控制 {0}", remoteSt.hostName)
+        : t("请开启自建实时同步，由电脑端代跑本地 CLI / 本地 AI")
     : hasBrainKeys
       ? getConfiguredLocalBrainSummary(state) || ext.model || ext.baseUrl
       : ext.kind === "openai_api"
@@ -16072,9 +16094,13 @@ function renderExternalDirectStageCard(
         : `${ext.command} ${ext.args.join(" ")}`.trim();
   const limitBannerHtml = remoteSt.isRemote
     ? !remoteSt.allowed
-      ? `<div class="wx-limit-banner warn">${tHtml("开源版与自建同步不支持跨设备远程控制电脑（仅支持同步账号、Cookie、代理池与聊天记录），请切换官方 Pro 同步服务后使用。")}</div>`
+      ? `<div class="wx-limit-banner warn">${tHtml("请先在设置中启用自建实时同步，即可由电脑端叠号代跑本地 CLI 与本地 AI 成员。")}</div>`
       : !remoteSt.online
-        ? `<div class="wx-limit-banner warn">${tHtml("目标电脑「{0}」当前离线，请保持电脑端叠号运行并连接官方实时同步。", escapeHtml(remoteSt.hostName))}</div>`
+        ? `<div class="wx-limit-banner warn">${
+            remoteSt.selfHostedRelay
+              ? tHtml("目标电脑「{0}」当前离线，请保持电脑端叠号运行并连接自建实时同步。", escapeHtml(remoteSt.hostName))
+              : tHtml("目标电脑「{0}」当前离线，请保持电脑端叠号运行并连接官方实时同步。", escapeHtml(remoteSt.hostName))
+          }</div>`
         : !remoteSt.remoteControlEnabled
           ? `<div class="wx-limit-banner warn">${tHtml("目标电脑「{0}」未开启「允许远程控制」，请在电脑端 内置大脑 → 电脑控制 中勾选。", escapeHtml(remoteSt.hostName))}</div>`
           : ""
@@ -16093,9 +16119,11 @@ function renderExternalDirectStageCard(
       : `<button id="ext-direct-edit-btn" class="btn" type="button" ${cueStageBusy ? "disabled" : ""}>${tHtml("配置")}</button>`,
     emptyTitle: t("{0} 单聊已就绪", ext.name),
     emptyDesc: remoteSt.isRemote
-      ? remoteSt.allowed
-        ? t("通过官方 Pro 端到端加密通道远程控制 {0}", remoteSt.hostName)
-        : t("跨设备远程控制电脑仅限官方 Pro 同步服务")
+      ? remoteSt.selfHostedRelay
+        ? t("通过自建端到端加密同步由 {0} 代跑执行", remoteSt.hostName)
+        : remoteSt.allowed
+          ? t("通过官方 Pro 端到端加密通道远程控制 {0}", remoteSt.hostName)
+          : t("请开启自建实时同步，由电脑端代跑本地 CLI / 本地 AI")
       : ext.kind === "openai_api"
         ? t("直接与该 OpenAI 兼容接口流式对话，支持多轮上下文、Markdown 渲染与文件附件。")
         : t("直接调用本地 CLI 成员对话（桌面端支持实时输出与停止中断）。"),

@@ -1430,14 +1430,101 @@ impl SessionManager {
     });
 
     #[cfg_attr(not(desktop), allow(unused_variables))]
-    let (cu_settings, mcp_servers) = {
+    let (cu_settings, mcp_servers, relay_setup) = {
       let guard = self.inner.lock().await;
+      let target_opt = Self::resolve_agent_relay_target_for_external(&guard, agent);
+      let relay = if let Some(target_dev_id) = target_opt {
+        let w = &guard.store.settings.webdav;
+        if w.provider != CloudSyncProvider::SelfHosted
+          || !w.auto_sync_enabled
+          || !w.sync_realtime_enabled
+          || w.auth_token.trim().is_empty()
+          || !guard.self_hosted_sync_status.connected
+        {
+          Some(Err(
+            "请先连接自建实时同步，再由电脑端代跑本地 CLI / 本地 AI 成员".to_string(),
+          ))
+        } else {
+          let now_check = now_ms();
+          match guard.remote_hosts.get(&target_dev_id) {
+            Some(host) if now_check.saturating_sub(host.last_seen_ms) <= 120_000 => Some(Ok((
+              target_dev_id,
+              w.clone(),
+            ))),
+            Some(_) => Some(Err(
+              "目标电脑心跳已超时，请确认电脑端叠号保持运行并连接自建实时同步".to_string(),
+            )),
+            None => Some(Err(
+              "目标电脑当前离线，请确认电脑端叠号已启动并连接自建实时同步".to_string(),
+            )),
+          }
+        }
+      } else {
+        None
+      };
       (
         guard.store.settings.computer_use.clone(),
         guard.store.settings.mcp_servers.clone(),
+        relay,
       )
     };
-    let result = match agent.kind {
+    let result = if let Some(relay_res) = relay_setup {
+      match relay_res {
+        Err(err_msg) => Err(err_msg),
+        Ok((target_device_id, webdav_cfg)) => {
+          let relay_atts: Vec<crate::protocol_client::DirectUploadAttachment> =
+            user_uploads_with_paths
+              .iter()
+              .filter(|(att, _)| !att.data_base64.trim().is_empty())
+              .map(|(att, _)| crate::protocol_client::DirectUploadAttachment {
+                local_path: None,
+                ..att.clone()
+              })
+              .collect();
+          let total_b64: usize = relay_atts.iter().map(|a| a.data_base64.len()).sum();
+          if total_b64 > 1_200_000 {
+            Err("跨设备同步群聊单次附件请控制在 900KB 以内".to_string())
+          } else {
+            let (tx, rx) = tokio::sync::oneshot::channel::<Result<String, String>>();
+            if let Ok(mut map) = self.remote_group_relay_waiters.lock() {
+              map.insert(msg_id.to_string(), tx);
+            }
+            let source_device_id = webdav_cfg.sync_device_id.clone();
+            Self::spawn_self_hosted_event_push(
+              app,
+              &webdav_cfg,
+              &self.self_hosted_rt,
+              "agent_relay_group_dispatch",
+              format!("{}:{}:{}", target_device_id, group_id, msg_id),
+              crate::self_hosted_sync::SyncEventPayload::AgentRelayGroupDispatch {
+                target_device_id,
+                source_device_id,
+                group_id: group_id.to_string(),
+                member_key: member_key.clone(),
+                msg_id: msg_id.to_string(),
+                user_msg_id: user_msg_id.to_string(),
+                system_section: system_section.clone(),
+                user_section: user_section.clone(),
+                full_prompt: full_prompt.clone(),
+                attachments: relay_atts,
+                created_at_ms: now_ms(),
+              },
+            );
+            match tokio::time::timeout(std::time::Duration::from_secs(300), rx).await {
+              Ok(Ok(inner_res)) => inner_res,
+              Ok(Err(_)) => Err("电脑端执行通道已中断".to_string()),
+              Err(_) => {
+                if let Ok(mut map) = self.remote_group_relay_waiters.lock() {
+                  map.remove(msg_id);
+                }
+                Err("等待电脑端代跑超时（300 秒），请确认电脑端叠号在线".to_string())
+              }
+            }
+          }
+        }
+      }
+    } else {
+      match agent.kind {
       ExternalAgentKind::OpenaiApi => {
         let uploads_only: Vec<crate::protocol_client::DirectUploadAttachment> = user_uploads_with_paths
           .iter()
@@ -1570,8 +1657,9 @@ impl SessionManager {
         #[cfg(not(desktop))]
         {
           let _ = (&full_prompt, &user_uploads_with_paths);
-          Err("移动端暂不支持本地 CLI 成员".to_string())
+          Err("未检测到在线电脑宿主，请确认电脑端叠号已启动并连接自建实时同步".to_string())
         }
+      }
       }
     };
 

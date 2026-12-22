@@ -1811,4 +1811,9 @@ export const english = {
   "浏览器不支持图片裁剪": "Image cropping is not supported",
   "头像图片压缩后仍过大，请更换图片": "Avatar image is still too large after compression",
   "无法解析该图片文件": "Unable to decode this image file",
+  "需开启实时同步": "Realtime Sync Required",
+  "自建同步在线": "Self-Hosted Sync Online",
+  "通过自建端到端加密同步由 {0} 代跑执行": "Relayed via E2EE self-hosted sync on {0}",
+  "请开启自建实时同步，由电脑端代跑本地 CLI / 本地 AI": "Enable self-hosted realtime sync to relay Local CLI / Local AI via desktop",
+  "请先在设置中启用自建实时同步，即可由电脑端叠号代跑本地 CLI 与本地 AI 成员。": "Enable self-hosted realtime sync in Settings to relay Local CLI and Local AI agents through your desktop.",
 } as const;

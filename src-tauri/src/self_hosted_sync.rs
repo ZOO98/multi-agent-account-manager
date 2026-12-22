@@ -1,7 +1,7 @@
 use crate::providers::ProviderId;
 use crate::session_manager::SessionManager;
 use crate::storage::{
-  CloudSyncProvider, GroupChatMessage, GroupChatRecord, NoteRecord, WebDavConfig,
+  AccountKey, CloudSyncProvider, GroupChatMessage, GroupChatRecord, NoteRecord, WebDavConfig,
 };
 use crate::sync_bundle::{
   cloud_http_request, normalize_http_sync_url, CloudSyncTestResult, MAX_SYNC_BODY_BYTES,
@@ -211,6 +211,72 @@ pub enum SyncEventPayload {
     #[serde(rename = "outboundFileSizeBytes")]
     outbound_file_size_bytes: Option<u64>,
   },
+  AgentRelayPresence {
+    #[serde(rename = "deviceId")]
+    device_id: String,
+    #[serde(rename = "deviceName")]
+    device_name: String,
+    platform: String,
+    #[serde(default, rename = "hostedAgentIds")]
+    hosted_agent_ids: Vec<String>,
+    #[serde(rename = "updatedAtMs")]
+    updated_at_ms: u64,
+  },
+  AgentRelayDirectDispatch {
+    #[serde(rename = "targetDeviceId")]
+    target_device_id: String,
+    #[serde(rename = "sourceDeviceId")]
+    source_device_id: String,
+    #[serde(rename = "providerId")]
+    provider_id: ProviderId,
+    #[serde(rename = "accountUuid")]
+    account_uuid: String,
+    #[serde(rename = "userMsgId")]
+    user_msg_id: String,
+    #[serde(rename = "assistantMsgId")]
+    assistant_msg_id: String,
+    content: String,
+    #[serde(default)]
+    attachments: Vec<crate::protocol_client::DirectUploadAttachment>,
+    #[serde(rename = "createdAtMs")]
+    created_at_ms: u64,
+  },
+  AgentRelayGroupDispatch {
+    #[serde(rename = "targetDeviceId")]
+    target_device_id: String,
+    #[serde(rename = "sourceDeviceId")]
+    source_device_id: String,
+    #[serde(rename = "groupId")]
+    group_id: String,
+    #[serde(rename = "memberKey")]
+    member_key: AccountKey,
+    #[serde(rename = "msgId")]
+    msg_id: String,
+    #[serde(rename = "userMsgId")]
+    user_msg_id: String,
+    #[serde(rename = "systemSection")]
+    system_section: String,
+    #[serde(rename = "userSection")]
+    user_section: String,
+    #[serde(rename = "fullPrompt")]
+    full_prompt: String,
+    #[serde(default)]
+    attachments: Vec<crate::protocol_client::DirectUploadAttachment>,
+    #[serde(rename = "createdAtMs")]
+    created_at_ms: u64,
+  },
+  AgentRelayCancel {
+    #[serde(rename = "targetDeviceId")]
+    target_device_id: String,
+    #[serde(rename = "sourceDeviceId")]
+    source_device_id: String,
+    #[serde(rename = "providerId")]
+    provider_id: ProviderId,
+    #[serde(rename = "accountUuid")]
+    account_uuid: String,
+    #[serde(rename = "msgId")]
+    msg_id: String,
+  },
 }
 
 impl SyncEventPayload {
@@ -228,6 +294,10 @@ impl SyncEventPayload {
       Self::RemoteTaskCancel { .. } => "remote_task_cancel",
       Self::RemoteToolCall { .. } => "remote_tool_call",
       Self::RemoteToolResult { .. } => "remote_tool_result",
+      Self::AgentRelayPresence { .. } => "agent_relay_presence",
+      Self::AgentRelayDirectDispatch { .. } => "agent_relay_direct_dispatch",
+      Self::AgentRelayGroupDispatch { .. } => "agent_relay_group_dispatch",
+      Self::AgentRelayCancel { .. } => "agent_relay_cancel",
     }
   }
 }
@@ -957,6 +1027,7 @@ pub struct SelfHostedRealtimeRuntime {
   stop_tx: watch::Sender<u64>,
   generation: AtomicU64,
   status: StdMutex<SelfHostedSyncStatus>,
+  pushed_event_ids: StdMutex<std::collections::VecDeque<String>>,
 }
 
 impl SelfHostedRealtimeRuntime {
@@ -966,7 +1037,36 @@ impl SelfHostedRealtimeRuntime {
       stop_tx,
       generation: AtomicU64::new(0),
       status: StdMutex::new(SelfHostedSyncStatus::default()),
+      pushed_event_ids: StdMutex::new(std::collections::VecDeque::new()),
     })
+  }
+
+  pub fn record_pushed_event_id(&self, event_id: &str) {
+    let clean = event_id.trim();
+    if clean.is_empty() {
+      return;
+    }
+    if let Ok(mut q) = self.pushed_event_ids.lock() {
+      if q.iter().any(|x| x == clean) {
+        return;
+      }
+      q.push_back(clean.to_string());
+      while q.len() > 2048 {
+        q.pop_front();
+      }
+    }
+  }
+
+  pub fn is_pushed_event_id(&self, event_id: &str) -> bool {
+    let clean = event_id.trim();
+    if clean.is_empty() {
+      return false;
+    }
+    self
+      .pushed_event_ids
+      .lock()
+      .map(|q| q.iter().any(|x| x == clean))
+      .unwrap_or(false)
   }
 
   pub fn status(&self) -> SelfHostedSyncStatus {
@@ -1163,13 +1263,18 @@ impl SelfHostedRealtimeRuntime {
           let app_hb = app.clone();
           tauri::async_runtime::spawn(async move {
             mgr_hb.push_local_host_presence(&app_hb).await;
+            mgr_hb.push_agent_relay_presence(&app_hb).await;
           });
         }
 
         let (mut ws_tx, mut ws_rx) = ws_stream.split();
         let mut heartbeat = tokio::time::interval(Duration::from_secs(25));
         heartbeat.tick().await;
+        let mut relay_poll = tokio::time::interval(Duration::from_secs(if cfg!(desktop) { 3 } else { 2 }));
+        relay_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        relay_poll.tick().await;
         let mut hb_ticks = 0u64;
+        let mut relay_poll_ticks = 0u64;
         let mut last_inbound_at = std::time::Instant::now();
 
         loop {
@@ -1181,6 +1286,21 @@ impl SelfHostedRealtimeRuntime {
             _ = stop_rx.changed() => {
               let _ = ws_tx.close().await;
               return;
+            }
+            _ = relay_poll.tick() => {
+              relay_poll_ticks = relay_poll_ticks.wrapping_add(1);
+              let should_poll = if cfg!(desktop) {
+                true
+              } else {
+                mgr.has_inflight_relay_tasks() || relay_poll_ticks % 6 == 0
+              };
+              if should_poll {
+                let mgr_poll = Arc::clone(&mgr);
+                let app_poll = app.clone();
+                tauri::async_runtime::spawn(async move {
+                  let _ = mgr_poll.self_hosted_sync_pull_events_internal(&app_poll).await;
+                });
+              }
             }
             _ = heartbeat.tick() => {
               if last_inbound_at.elapsed() >= Duration::from_secs(60) {
@@ -1197,6 +1317,7 @@ impl SelfHostedRealtimeRuntime {
                 let app_hb = app.clone();
                 tauri::async_runtime::spawn(async move {
                   mgr_hb.push_local_host_presence(&app_hb).await;
+                  mgr_hb.push_agent_relay_presence(&app_hb).await;
                 });
               }
               if hb_ticks % 3 == 0 {
@@ -1501,5 +1622,59 @@ mod tests {
     let f2 = format_stable_device_id("mac", "ABC-123");
     assert_eq!(f1, f2);
     assert_eq!(f1.len(), 32);
+  }
+
+  #[test]
+  fn agent_relay_sync_event_variants_roundtrip_and_non_remote_kind() {
+    let variants = vec![
+      SyncEventPayload::AgentRelayPresence {
+        device_id: "dev_win_test1".to_string(),
+        device_name: "Desktop-PC".to_string(),
+        platform: "windows".to_string(),
+        hosted_agent_ids: vec!["agent-cli-1".to_string()],
+        updated_at_ms: 999_001,
+      },
+      SyncEventPayload::AgentRelayDirectDispatch {
+        target_device_id: "dev_win_test1".to_string(),
+        source_device_id: "dev_and_test2".to_string(),
+        provider_id: ProviderId::cli(),
+        account_uuid: "00000000-0000-4000-8000-000000000c01".to_string(),
+        user_msg_id: "u-relay-1".to_string(),
+        assistant_msg_id: "a-relay-1".to_string(),
+        content: "检查服务状态".to_string(),
+        attachments: Vec::new(),
+        created_at_ms: 999_002,
+      },
+      SyncEventPayload::AgentRelayGroupDispatch {
+        target_device_id: "dev_win_test1".to_string(),
+        source_device_id: "dev_and_test2".to_string(),
+        group_id: "grp-1".to_string(),
+        member_key: AccountKey {
+          provider_id: ProviderId::cli(),
+          uuid: "00000000-0000-4000-8000-000000000c01".to_string(),
+        },
+        msg_id: "gm-1".to_string(),
+        user_msg_id: "gu-1".to_string(),
+        system_section: "sys".to_string(),
+        user_section: "usr".to_string(),
+        full_prompt: "full".to_string(),
+        attachments: Vec::new(),
+        created_at_ms: 999_003,
+      },
+      SyncEventPayload::AgentRelayCancel {
+        target_device_id: "dev_win_test1".to_string(),
+        source_device_id: "dev_and_test2".to_string(),
+        provider_id: ProviderId::cli(),
+        account_uuid: "00000000-0000-4000-8000-000000000c01".to_string(),
+        msg_id: "a-relay-1".to_string(),
+      },
+    ];
+    for p in variants {
+      assert!(!p.expected_kind().starts_with("remote_"));
+      let ct = crate::sync_bundle::encrypt_sync_event_json(&p, "pass1234", EVENT_SCOPE_DEFAULT)
+        .expect("encrypt agent relay event");
+      let dec = decrypt_event_payload(&ct, "pass1234").expect("decrypt agent relay event");
+      assert_eq!(serde_json::to_value(&p).unwrap(), serde_json::to_value(&dec).unwrap());
+    }
   }
 }

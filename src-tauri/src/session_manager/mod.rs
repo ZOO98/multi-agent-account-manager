@@ -1153,6 +1153,9 @@ pub struct SessionManager {
     std::sync::Mutex<HashMap<String, tokio::sync::oneshot::Sender<(String, Option<String>)>>>,
   remote_tool_waiters:
     std::sync::Mutex<HashMap<String, tokio::sync::oneshot::Sender<RemoteToolExecResult>>>,
+  remote_group_relay_waiters:
+    std::sync::Mutex<HashMap<String, tokio::sync::oneshot::Sender<Result<String, String>>>>,
+  inflight_remote_direct_ids: std::sync::Mutex<HashSet<String>>,
   #[cfg(desktop)]
   browser_bridge: Arc<crate::browser_bridge::BrowserBridgeRuntime>,
   #[cfg(desktop)]
@@ -1193,7 +1196,102 @@ impl Drop for MuseInFlightGuard<'_> {
   }
 }
 
+fn bootstrap_default_true() -> bool {
+  true
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BootstrapSyncConfig {
+  server_url: String,
+  #[serde(default)]
+  user_id: String,
+  username: String,
+  access_token: String,
+  sync_passphrase: String,
+  #[serde(default)]
+  plan: String,
+  #[serde(default)]
+  plan_expires_at_ms: u64,
+  #[serde(default)]
+  max_devices: u32,
+  #[serde(default = "bootstrap_default_true")]
+  auto_include_proxy: bool,
+  #[serde(default = "bootstrap_default_true")]
+  auto_include_full_config: bool,
+}
+
+pub(crate) fn apply_bootstrap_sync_from_b64(store: &mut AccountsStoreFile, raw_b64: &str) -> bool {
+  let clean_b64 = raw_b64.trim();
+  if clean_b64.is_empty() {
+    return false;
+  }
+  let is_fresh = store.accounts.is_empty()
+    && store.external_agents.is_empty()
+    && store.settings.webdav.url.trim().is_empty()
+    && store.settings.webdav.auth_token.trim().is_empty()
+    && !store.cloud_account.is_logged_in();
+  if !is_fresh {
+    return false;
+  }
+  use base64::Engine as _;
+  let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(clean_b64) else {
+    return false;
+  };
+  let Ok(cfg) = serde_json::from_slice::<BootstrapSyncConfig>(&bytes) else {
+    return false;
+  };
+  let Ok(server_url) = crate::self_hosted_sync::normalize_self_hosted_url(&cfg.server_url) else {
+    return false;
+  };
+  let username = cfg.username.trim().to_string();
+  let access_token = cfg.access_token.trim().to_string();
+  let sync_passphrase = cfg.sync_passphrase.trim().to_string();
+  if username.is_empty() || access_token.is_empty() || sync_passphrase.chars().count() < 4 {
+    return false;
+  }
+  let local_device_id = store.settings.webdav.ensure_device_id();
+  store.cloud_account.server_url = server_url.clone();
+  store.cloud_account.user_id = cfg.user_id.trim().to_string();
+  store.cloud_account.username = username.clone();
+  store.cloud_account.device_id = local_device_id.clone();
+  store.cloud_account.access_token = access_token.clone();
+  store.cloud_account.plan = cfg.plan.trim().to_string();
+  store.cloud_account.plan_expires_at_ms = cfg.plan_expires_at_ms;
+  store.cloud_account.max_devices = cfg.max_devices;
+  store.cloud_account.logged_in_at_ms = now_ms();
+
+  let w = &mut store.settings.webdav;
+  w.provider = CloudSyncProvider::SelfHosted;
+  w.url = server_url;
+  w.username = username;
+  w.auth_token = access_token;
+  w.sync_passphrase = sync_passphrase;
+  w.sync_device_id = local_device_id;
+  w.auto_sync_enabled = true;
+  w.auto_pull_on_startup = true;
+  w.auto_pull_on_resume = true;
+  w.sync_realtime_enabled = true;
+  w.auto_include_proxy = cfg.auto_include_proxy;
+  w.auto_include_full_config = cfg.auto_include_full_config;
+  true
+}
+
 impl SessionManager {
+  pub(crate) fn has_inflight_relay_tasks(&self) -> bool {
+    let has_group = self
+      .remote_group_relay_waiters
+      .lock()
+      .map(|m| !m.is_empty())
+      .unwrap_or(false);
+    let has_direct = self
+      .inflight_remote_direct_ids
+      .lock()
+      .map(|m| !m.is_empty())
+      .unwrap_or(false);
+    has_group || has_direct
+  }
+
   pub fn new(app_data_dir: PathBuf) -> Self {
     crate::observability::init(app_data_dir.clone());
     let mut loaded = load_or_migrate_store(&app_data_dir.join("accounts.json"));
@@ -1214,6 +1312,12 @@ impl SessionManager {
     let _local_device_id = loaded.store.settings.webdav.ensure_device_id();
     if loaded.store.settings.webdav.sync_device_id != prev_device_id {
       startup_store_dirty = true;
+    }
+    if let Some(bootstrap_b64) = option_env!("DIEHAO_BOOTSTRAP_SYNC_B64") {
+      if apply_bootstrap_sync_from_b64(&mut loaded.store, bootstrap_b64) {
+        startup_store_dirty = true;
+        crate::observability::log_event("INFO", "sync", "applied compile-time bootstrap sync config");
+      }
     }
     #[cfg(desktop)]
     {
@@ -1332,6 +1436,8 @@ impl SessionManager {
       dot_followup_watchers: std::sync::Mutex::new(HashMap::new()),
       group_webview_interactions: std::sync::Mutex::new(HashMap::new()),
       remote_tool_waiters: std::sync::Mutex::new(HashMap::new()),
+      remote_group_relay_waiters: std::sync::Mutex::new(HashMap::new()),
+      inflight_remote_direct_ids: std::sync::Mutex::new(HashSet::new()),
       #[cfg(desktop)]
       browser_bridge,
       #[cfg(desktop)]
@@ -2544,7 +2650,11 @@ impl SessionManager {
         .to_snapshot(crate::self_hosted_sync::official_server_url().as_deref()),
       remote_hosts: if crate::extensions::is_remote_control_sync_allowed(
         &locked.store.settings.webdav.url,
-      ) {
+      ) || (locked.store.settings.webdav.provider == CloudSyncProvider::SelfHosted
+        && locked.store.settings.webdav.auto_sync_enabled
+        && locked.store.settings.webdav.sync_realtime_enabled
+        && !locked.store.settings.webdav.url.trim().is_empty())
+      {
         locked.remote_hosts.values().cloned().collect()
       } else {
         Vec::new()

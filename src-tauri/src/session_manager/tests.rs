@@ -2519,3 +2519,43 @@
     assert_eq!(preview.chars().count(), 1500);
     let _ = std::fs::remove_dir_all(&tmp);
   }
+
+  #[test]
+  fn bootstrap_sync_from_b64_applies_only_to_fresh_store() {
+    use base64::Engine as _;
+    let payload = serde_json::json!({
+      "serverUrl": "https://sync.example.com/diehao/",
+      "userId": "u-123",
+      "username": "alice",
+      "accessToken": "tok-secret-1",
+      "syncPassphrase": "my-passphrase-123",
+      "autoIncludeProxy": true,
+      "autoIncludeFullConfig": true
+    });
+    let b64 = base64::engine::general_purpose::STANDARD.encode(payload.to_string().as_bytes());
+
+    let mut fresh = AccountsStoreFile::default();
+    let local_id = fresh.settings.webdav.ensure_device_id();
+    assert!(apply_bootstrap_sync_from_b64(&mut fresh, &b64));
+    assert_eq!(fresh.cloud_account.server_url, "https://sync.example.com/diehao");
+    assert_eq!(fresh.cloud_account.username, "alice");
+    assert_eq!(fresh.cloud_account.device_id, local_id);
+    assert_eq!(fresh.settings.webdav.provider, CloudSyncProvider::SelfHosted);
+    assert_eq!(fresh.settings.webdav.url, "https://sync.example.com/diehao");
+    assert_eq!(fresh.settings.webdav.sync_device_id, local_id);
+    assert!(fresh.settings.webdav.auto_sync_enabled);
+    assert!(fresh.settings.webdav.auto_pull_on_startup);
+    assert!(fresh.settings.webdav.sync_realtime_enabled);
+    assert!(fresh.settings.webdav.auto_include_full_config);
+
+    // Calling again on an already-configured store must be a no-op
+    let payload2 = serde_json::json!({
+      "serverUrl": "https://other.example.com",
+      "username": "bob",
+      "accessToken": "tok-other",
+      "syncPassphrase": "other-passphrase"
+    });
+    let b64_2 = base64::engine::general_purpose::STANDARD.encode(payload2.to_string().as_bytes());
+    assert!(!apply_bootstrap_sync_from_b64(&mut fresh, &b64_2));
+    assert_eq!(fresh.cloud_account.username, "alice");
+  }

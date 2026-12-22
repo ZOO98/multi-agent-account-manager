@@ -146,13 +146,13 @@ impl SessionManager {
         return Ok((alias, None, None, brain_targets));
       }
       if let Some(ext) = ext_opt {
-        let target_dev = Self::resolve_remote_target_for_external(locked, &ext);
+        let target_dev = Self::resolve_agent_relay_target_for_external(locked, &ext);
         return Ok((alias, Some(ext), target_dev, Vec::new()));
       }
       return Err("请先配置内置大脑模型或选择已登录的 Agent 账号".to_string());
     }
     let ext = ext_opt.ok_or_else(|| "未找到对应的 API / CLI 成员配置".to_string())?;
-    let target_dev = Self::resolve_remote_target_for_external(locked, &ext);
+    let target_dev = Self::resolve_agent_relay_target_for_external(locked, &ext);
     Ok((ext.name.clone(), Some(ext), target_dev, Vec::new()))
   }
 
@@ -1321,8 +1321,9 @@ impl SessionManager {
         && locked.store.settings.webdav.provider == CloudSyncProvider::SelfHosted
         && locked.store.settings.webdav.auto_sync_enabled
         && locked.store.settings.webdav.sync_realtime_enabled
-        && locked.store.settings.computer_use.allow_remote_control
-        && crate::extensions::is_remote_control_sync_allowed(&locked.store.settings.webdav.url)
+        && (provider_id.is_external()
+          || (locked.store.settings.computer_use.allow_remote_control
+            && crate::extensions::is_remote_control_sync_allowed(&locked.store.settings.webdav.url)))
       {
         let now = now_ms();
         let last_ts = locked
@@ -1463,11 +1464,13 @@ impl SessionManager {
           .external_agents
           .iter()
           .find(|e| e.account_key() == key)
-          .and_then(|ext| Self::resolve_remote_target_for_external(&locked, ext))
+          .and_then(|ext| Self::resolve_agent_relay_target_for_external(&locked, ext))
           .map(|_| locked.store.settings.webdav.url.clone())
       };
       if let Some(sync_url) = pre_remote_sync {
-        crate::extensions::verify_remote_control_sync_access(app, &sync_url).await?;
+        if crate::extensions::is_remote_control_sync_allowed(&sync_url) {
+          crate::extensions::verify_remote_control_sync_access(app, &sync_url).await?;
+        }
       }
     }
     let (remote_target_device_id, proxy_url, timezone, external_agent, brain_targets, bound_thread_url, last_remote_event_id, context_prompt, user_msg_id, assistant_msg_id, snap) = {
@@ -1482,11 +1485,9 @@ impl SessionManager {
             || w.auth_token.trim().is_empty()
             || !locked.self_hosted_sync_status.connected
           {
-            return Err("请先登录并连接自建实时同步，再向远程电脑发送指令".to_string());
+            return Err("请先登录并连接自建实时同步，再转发至电脑端执行".to_string());
           }
-          if !crate::extensions::is_remote_control_sync_allowed(&w.url) {
-            return Err("自建同步服务不支持远程指令控制电脑，请使用官方 Pro 同步服务".to_string());
-          }
+          let is_pro_remote = crate::extensions::is_remote_control_sync_allowed(&w.url);
           let now_check = now_ms();
           let Some(host) = locked.remote_hosts.get(target_id) else {
             return Err("目标电脑当前离线，请确认电脑端叠号已启动并连接同步".to_string());
@@ -1494,7 +1495,7 @@ impl SessionManager {
           if now_check.saturating_sub(host.last_seen_ms) > 120_000 {
             return Err("目标电脑心跳已超时，请确认电脑端叠号保持运行".to_string());
           }
-          if !host.remote_control_enabled {
+          if is_pro_remote && !host.remote_control_enabled {
             return Err("目标电脑尚未在设置中开启「允许远程控制」".to_string());
           }
           if atts.iter().any(|a| {
@@ -1502,11 +1503,11 @@ impl SessionManager {
               .as_deref()
               .is_some_and(|p| !p.trim().is_empty())
           }) {
-            return Err("远程控电脑任务暂不支持纯本地路径附件，请重新选择 50MB 以内的文件发送".to_string());
+            return Err("跨设备同步任务暂不支持纯本地路径附件，请重新选择文件发送".to_string());
           }
           let total_b64: usize = atts.iter().map(|a| a.data_base64.len()).sum();
           if total_b64 > 1_200_000 {
-            return Err("远程控电脑单次附件请控制在 900KB 以内".to_string());
+            return Err("跨设备同步单次附件请控制在 900KB 以内".to_string());
           }
         }
         (alias, None, None, ext_opt, brain_targets, None, target_dev)
@@ -1752,24 +1753,48 @@ impl SessionManager {
       }
       if let Some(ref target_dev_id) = remote_target_dev {
         let local_dev_id = locked.store.settings.webdav.sync_device_id.clone();
-        Self::spawn_self_hosted_event_push(
-          app,
-          &locked.store.settings.webdav,
-          &self.self_hosted_rt,
-          "remote_task_dispatch",
-          format!("{}:{}:{}", target_dev_id, key.provider_id.as_str(), assistant_id),
-          crate::self_hosted_sync::SyncEventPayload::RemoteTaskDispatch {
-            target_device_id: target_dev_id.clone(),
-            source_device_id: local_dev_id,
-            provider_id: key.provider_id.clone(),
-            account_uuid: uuid.clone(),
-            user_msg_id: user_msg_id.clone(),
-            assistant_msg_id: assistant_id.clone(),
-            content: content.clone(),
-            attachments: atts.clone(),
-            created_at_ms: now,
-          },
-        );
+        if let Ok(mut set) = self.inflight_remote_direct_ids.lock() {
+          set.insert(assistant_id.clone());
+        }
+        if crate::extensions::is_remote_control_sync_allowed(&locked.store.settings.webdav.url) {
+          Self::spawn_self_hosted_event_push(
+            app,
+            &locked.store.settings.webdav,
+            &self.self_hosted_rt,
+            "remote_task_dispatch",
+            format!("{}:{}:{}", target_dev_id, key.provider_id.as_str(), assistant_id),
+            crate::self_hosted_sync::SyncEventPayload::RemoteTaskDispatch {
+              target_device_id: target_dev_id.clone(),
+              source_device_id: local_dev_id,
+              provider_id: key.provider_id.clone(),
+              account_uuid: uuid.clone(),
+              user_msg_id: user_msg_id.clone(),
+              assistant_msg_id: assistant_id.clone(),
+              content: content.clone(),
+              attachments: atts.clone(),
+              created_at_ms: now,
+            },
+          );
+        } else {
+          Self::spawn_self_hosted_event_push(
+            app,
+            &locked.store.settings.webdav,
+            &self.self_hosted_rt,
+            "agent_relay_direct_dispatch",
+            format!("{}:{}:{}", target_dev_id, key.provider_id.as_str(), assistant_id),
+            crate::self_hosted_sync::SyncEventPayload::AgentRelayDirectDispatch {
+              target_device_id: target_dev_id.clone(),
+              source_device_id: local_dev_id,
+              provider_id: key.provider_id.clone(),
+              account_uuid: uuid.clone(),
+              user_msg_id: user_msg_id.clone(),
+              assistant_msg_id: assistant_id.clone(),
+              content: content.clone(),
+              attachments: atts.clone(),
+              created_at_ms: now,
+            },
+          );
+        }
       } else {
         Self::spawn_self_hosted_event_push_with_media(
           app,
@@ -3317,6 +3342,9 @@ impl SessionManager {
         let _ = tx.send(());
       }
     }
+    if let Ok(mut set) = self.inflight_remote_direct_ids.lock() {
+      set.remove(msg_id);
+    }
     if provider_id.is_external() {
       let remote_cancel = {
         let locked = self.inner.lock().await;
@@ -3325,24 +3353,42 @@ impl SessionManager {
           .external_agents
           .iter()
           .find(|e| e.account_key() == key)
-          .and_then(|e| Self::resolve_remote_target_for_external(&locked, e))
+          .and_then(|e| Self::resolve_agent_relay_target_for_external(&locked, e))
           .map(|target_device_id| (target_device_id, locked.store.settings.webdav.clone()))
       };
       if let Some((target_device_id, webdav)) = remote_cancel {
-        crate::extensions::verify_remote_control_sync_access(app, &webdav.url).await?;
-        Self::spawn_self_hosted_event_push(
-          app,
-          &webdav,
-          &self.self_hosted_rt,
-          "remote_task_cancel",
-          format!("{}:{}:{}", target_device_id, provider_id.as_str(), msg_id),
-          crate::self_hosted_sync::SyncEventPayload::RemoteTaskCancel {
-            target_device_id,
-            provider_id,
-            account_uuid: uuid,
-            msg_id: msg_id.to_string(),
-          },
-        );
+        if crate::extensions::is_remote_control_sync_allowed(&webdav.url) {
+          crate::extensions::verify_remote_control_sync_access(app, &webdav.url).await?;
+          Self::spawn_self_hosted_event_push(
+            app,
+            &webdav,
+            &self.self_hosted_rt,
+            "remote_task_cancel",
+            format!("{}:{}:{}", target_device_id, provider_id.as_str(), msg_id),
+            crate::self_hosted_sync::SyncEventPayload::RemoteTaskCancel {
+              target_device_id,
+              provider_id,
+              account_uuid: uuid,
+              msg_id: msg_id.to_string(),
+            },
+          );
+        } else {
+          let source_device_id = webdav.sync_device_id.clone();
+          Self::spawn_self_hosted_event_push(
+            app,
+            &webdav,
+            &self.self_hosted_rt,
+            "agent_relay_cancel",
+            format!("{}:{}:{}", target_device_id, provider_id.as_str(), msg_id),
+            crate::self_hosted_sync::SyncEventPayload::AgentRelayCancel {
+              target_device_id,
+              source_device_id,
+              provider_id,
+              account_uuid: uuid,
+              msg_id: msg_id.to_string(),
+            },
+          );
+        }
       }
     }
     Ok(self.finalize_cancelled_direct_reply(app, &key, msg_id).await)
@@ -3379,11 +3425,13 @@ impl SessionManager {
           .external_agents
           .iter()
           .find(|e| e.account_key() == key)
-          .and_then(|ext| Self::resolve_remote_target_for_external(&locked, ext))
+          .and_then(|ext| Self::resolve_agent_relay_target_for_external(&locked, ext))
           .map(|_| locked.store.settings.webdav.url.clone())
       };
       if let Some(sync_url) = pre_remote_sync {
-        crate::extensions::verify_remote_control_sync_access(app, &sync_url).await?;
+        if crate::extensions::is_remote_control_sync_allowed(&sync_url) {
+          crate::extensions::verify_remote_control_sync_access(app, &sync_url).await?;
+        }
       }
     }
     let (remote_target_device_id, proxy_url, timezone, external_agent, brain_targets, content, retry_atts, bound_thread_url, last_remote_event_id, context_prompt, retry_user_id, snap) = {
@@ -3398,11 +3446,9 @@ impl SessionManager {
             || w.auth_token.trim().is_empty()
             || !locked.self_hosted_sync_status.connected
           {
-            return Err("请先登录并连接自建实时同步，再向远程电脑发送指令".to_string());
+            return Err("请先登录并连接自建实时同步，再转发至电脑端执行".to_string());
           }
-          if !crate::extensions::is_remote_control_sync_allowed(&w.url) {
-            return Err("自建同步服务不支持远程指令控制电脑，请使用官方 Pro 同步服务".to_string());
-          }
+          let is_pro_remote = crate::extensions::is_remote_control_sync_allowed(&w.url);
           let now_check = now_ms();
           let Some(host) = locked.remote_hosts.get(target_id) else {
             return Err("目标电脑当前离线，请确认电脑端叠号已启动并连接同步".to_string());
@@ -3410,7 +3456,7 @@ impl SessionManager {
           if now_check.saturating_sub(host.last_seen_ms) > 120_000 {
             return Err("目标电脑心跳已超时，请确认电脑端叠号保持运行".to_string());
           }
-          if !host.remote_control_enabled {
+          if is_pro_remote && !host.remote_control_enabled {
             return Err("目标电脑尚未在设置中开启「允许远程控制」".to_string());
           }
         }
@@ -3600,30 +3646,55 @@ impl SessionManager {
       locked.persist()?;
       if let Some(ref target_dev_id) = remote_target_dev {
         let local_dev_id = locked.store.settings.webdav.sync_device_id.clone();
-        Self::spawn_self_hosted_event_push(
-          app,
-          &locked.store.settings.webdav,
-          &self.self_hosted_rt,
-          "remote_task_dispatch",
-          format!("{}:{}:{}", target_dev_id, key.provider_id.as_str(), msg_id),
-          crate::self_hosted_sync::SyncEventPayload::RemoteTaskDispatch {
-            target_device_id: target_dev_id.clone(),
-            source_device_id: local_dev_id,
-            provider_id: key.provider_id.clone(),
-            account_uuid: uuid.clone(),
-            user_msg_id: retry_user_id.clone(),
-            assistant_msg_id: msg_id.to_string(),
-            content: prompt.clone(),
-            attachments: retry_atts
-              .iter()
-              .map(|a| crate::protocol_client::DirectUploadAttachment {
-                local_path: None,
-                ..a.clone()
-              })
-              .collect(),
-            created_at_ms: now_ms(),
-          },
-        );
+        if let Ok(mut set) = self.inflight_remote_direct_ids.lock() {
+          set.insert(msg_id.to_string());
+        }
+        let cleaned_atts: Vec<crate::protocol_client::DirectUploadAttachment> = retry_atts
+          .iter()
+          .map(|a| crate::protocol_client::DirectUploadAttachment {
+            local_path: None,
+            ..a.clone()
+          })
+          .collect();
+        if crate::extensions::is_remote_control_sync_allowed(&locked.store.settings.webdav.url) {
+          Self::spawn_self_hosted_event_push(
+            app,
+            &locked.store.settings.webdav,
+            &self.self_hosted_rt,
+            "remote_task_dispatch",
+            format!("{}:{}:{}", target_dev_id, key.provider_id.as_str(), msg_id),
+            crate::self_hosted_sync::SyncEventPayload::RemoteTaskDispatch {
+              target_device_id: target_dev_id.clone(),
+              source_device_id: local_dev_id,
+              provider_id: key.provider_id.clone(),
+              account_uuid: uuid.clone(),
+              user_msg_id: retry_user_id.clone(),
+              assistant_msg_id: msg_id.to_string(),
+              content: prompt.clone(),
+              attachments: cleaned_atts,
+              created_at_ms: now_ms(),
+            },
+          );
+        } else {
+          Self::spawn_self_hosted_event_push(
+            app,
+            &locked.store.settings.webdav,
+            &self.self_hosted_rt,
+            "agent_relay_direct_dispatch",
+            format!("{}:{}:{}", target_dev_id, key.provider_id.as_str(), msg_id),
+            crate::self_hosted_sync::SyncEventPayload::AgentRelayDirectDispatch {
+              target_device_id: target_dev_id.clone(),
+              source_device_id: local_dev_id,
+              provider_id: key.provider_id.clone(),
+              account_uuid: uuid.clone(),
+              user_msg_id: retry_user_id.clone(),
+              assistant_msg_id: msg_id.to_string(),
+              content: prompt.clone(),
+              attachments: cleaned_atts,
+              created_at_ms: now_ms(),
+            },
+          );
+        }
       }
       let snap = Self::snapshot_from_locked(&locked);
       (remote_target_dev, proxy_url, timezone, external_agent, brain_targets, prompt, retry_atts, bound_thread, last_remote_event_id, ctx_prompt, retry_user_id, snap)

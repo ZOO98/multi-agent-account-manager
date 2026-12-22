@@ -3326,6 +3326,7 @@ impl SessionManager {
     let token = cfg.auth_token.clone();
     let passphrase = cfg.sync_passphrase.clone();
     let event_id = Uuid::new_v4().hyphenated().to_string();
+    rt.record_pushed_event_id(&event_id);
     tauri::async_runtime::spawn(async move {
       if let Some(ref data_dir) = app_data_dir {
         match &mut payload {
@@ -3404,6 +3405,92 @@ impl SessionManager {
       None
     } else {
       Some(host_id.to_string())
+    }
+  }
+
+  pub(super) fn resolve_agent_relay_target_for_external(
+    locked: &InnerState,
+    ext: &ExternalAgentRecord,
+  ) -> Option<String> {
+    if let Some(target) = Self::resolve_remote_target_for_external(locked, ext) {
+      return Some(target);
+    }
+    #[cfg(not(desktop))]
+    {
+      let needs_relay = ext.kind == ExternalAgentKind::LocalCli || ext.requires_host_binding();
+      if needs_relay {
+        let now = now_ms();
+        if let Some(host) = locked
+          .remote_hosts
+          .values()
+          .filter(|h| now.saturating_sub(h.last_seen_ms) <= 120_000)
+          .find(|h| h.hosted_agent_ids.iter().any(|id| id == &ext.id))
+        {
+          return Some(host.device_id.clone());
+        }
+        if let Some(host) = locked
+          .remote_hosts
+          .values()
+          .filter(|h| now.saturating_sub(h.last_seen_ms) <= 120_000)
+          .max_by_key(|h| h.last_seen_ms)
+        {
+          return Some(host.device_id.clone());
+        }
+      }
+    }
+    None
+  }
+
+  pub(crate) async fn push_agent_relay_presence(&self, app: &AppHandle) {
+    #[cfg(desktop)]
+    {
+      let payload_info = {
+        let locked = self.inner.lock().await;
+        let cfg = locked.store.settings.webdav.clone();
+        let dev_id = cfg.sync_device_id.trim().to_string();
+        let sh_ready = cfg.provider == CloudSyncProvider::SelfHosted
+          && cfg.auto_sync_enabled
+          && cfg.sync_realtime_enabled
+          && !cfg.url.trim().is_empty()
+          && !cfg.auth_token.trim().is_empty()
+          && cfg.sync_passphrase.trim().chars().count() >= 4;
+        if dev_id.is_empty() || !sh_ready {
+          None
+        } else {
+          let hosted_agent_ids = locked
+            .store
+            .external_agents
+            .iter()
+            .filter(|e| {
+              e.host_device_id.as_deref() == Some(dev_id.as_str())
+                || (e.host_device_id.is_none() && e.requires_host_binding())
+            })
+            .map(|e| e.id.clone())
+            .collect::<Vec<_>>();
+          Some((cfg, dev_id, hosted_agent_ids))
+        }
+      };
+      let Some((cfg, dev_id, hosted_agent_ids)) = payload_info else {
+        return;
+      };
+      Self::spawn_self_hosted_event_push(
+        app,
+        &cfg,
+        &self.self_hosted_rt,
+        "agent_relay_presence",
+        dev_id.clone(),
+        crate::self_hosted_sync::SyncEventPayload::AgentRelayPresence {
+          device_id: dev_id,
+          device_name: crate::self_hosted_sync::default_device_name(),
+          platform: platform::current_platform_name().to_string(),
+          hosted_agent_ids,
+          updated_at_ms: now_ms(),
+        },
+      );
+    }
+    #[cfg(not(desktop))]
+    {
+      let _ = app;
     }
   }
 
@@ -3494,19 +3581,44 @@ impl SessionManager {
 
     for env in envelopes {
       max_seq = max_seq.max(env.seq);
-      if !local_device_id.is_empty() && env.device_id == local_device_id {
+      if self.self_hosted_rt.is_pushed_event_id(&env.event_id) {
         continue;
       }
-      non_local_count += 1;
+      let same_server_device = !local_device_id.is_empty() && env.device_id == local_device_id;
+      if !same_server_device {
+        non_local_count += 1;
+      }
       match crate::self_hosted_sync::decrypt_event_payload(&env.ciphertext, &passphrase) {
         Ok(payload) => {
           if !env.kind.trim().eq_ignore_ascii_case(payload.expected_kind()) {
             continue;
           }
+          if same_server_device {
+            let allow_shared_token_payload = matches!(
+              &payload,
+              crate::self_hosted_sync::SyncEventPayload::AgentRelayPresence { device_id, .. }
+                if device_id.trim() != local_device_id
+            ) || matches!(
+              &payload,
+              crate::self_hosted_sync::SyncEventPayload::AgentRelayDirectDispatch { source_device_id, .. }
+                | crate::self_hosted_sync::SyncEventPayload::AgentRelayGroupDispatch { source_device_id, .. }
+                | crate::self_hosted_sync::SyncEventPayload::AgentRelayCancel { source_device_id, .. }
+                if source_device_id.trim() != local_device_id
+            ) || matches!(
+              &payload,
+              crate::self_hosted_sync::SyncEventPayload::GroupUpsert { .. }
+                | crate::self_hosted_sync::SyncEventPayload::GroupMessageUpsert { .. }
+                | crate::self_hosted_sync::SyncEventPayload::DirectMessageUpsert { .. }
+                | crate::self_hosted_sync::SyncEventPayload::NoteUpsert { .. }
+            );
+            if !allow_shared_token_payload {
+              continue;
+            }
+          }
           decoded.push(payload);
         }
         Err(err) => {
-          if first_decrypt_err.is_none() {
+          if !same_server_device && first_decrypt_err.is_none() {
             first_decrypt_err = Some(err);
           }
         }
@@ -3546,8 +3658,22 @@ impl SessionManager {
       assistant_msg_id: String,
     }
 
+    #[cfg_attr(not(desktop), allow(dead_code))]
+    struct PendingAgentRelayGroupDispatch {
+      group_id: String,
+      member_key: AccountKey,
+      ext: ExternalAgentRecord,
+      msg_id: String,
+      system_section: String,
+      user_section: String,
+      full_prompt: String,
+      attachments: Vec<crate::protocol_client::DirectUploadAttachment>,
+    }
+
     let applied_count = decoded.len();
     let mut pending_dispatches: Vec<PendingRemoteDirectDispatch> = Vec::new();
+    let mut pending_group_relays: Vec<PendingAgentRelayGroupDispatch> = Vec::new();
+    let mut pending_group_relay_results: Vec<(String, Result<String, String>)> = Vec::new();
     let mut pending_approvals: Vec<(String, String)> = Vec::new();
     let mut pending_cancels: Vec<(AccountKey, String)> = Vec::new();
     let mut pending_remote_tool_calls: Vec<crate::extensions::InboundRemoteToolCall> = Vec::new();
@@ -3609,10 +3735,17 @@ impl SessionManager {
             }
           }
           crate::self_hosted_sync::SyncEventPayload::GroupMessageUpsert { group_id, mut message } => {
+            let awaiting_relay = self
+              .remote_group_relay_waiters
+              .lock()
+              .map(|m| m.contains_key(&message.id))
+              .unwrap_or(false);
+            let is_recent_msg = now_ms().saturating_sub(message.created_at_ms) <= 300_000;
             if matches!(
               message.status,
               GroupReplyStatus::Queued | GroupReplyStatus::Sending | GroupReplyStatus::Streaming
-            ) {
+            ) && !(awaiting_relay && is_recent_msg)
+            {
               message.stage_label = None;
               if message.content.trim().is_empty() {
                 message.status = GroupReplyStatus::Error;
@@ -3621,6 +3754,22 @@ impl SessionManager {
                   .get_or_insert_with(|| "同步时上轮回复未完成".to_string());
               } else {
                 message.status = GroupReplyStatus::Done;
+              }
+            }
+            if awaiting_relay {
+              match message.status {
+                GroupReplyStatus::Done => {
+                  pending_group_relay_results.push((message.id.clone(), Ok(message.content.clone())));
+                }
+                GroupReplyStatus::Error => {
+                  let err_txt = message
+                    .error
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "电脑端执行失败".to_string());
+                  pending_group_relay_results.push((message.id.clone(), Err(err_txt)));
+                }
+                _ => {}
               }
             }
             if let Some(existing_grp) = locked
@@ -3635,10 +3784,25 @@ impl SessionManager {
                 .find(|m| m.id == message.id)
               {
                 let media_merged = Self::merge_message_media_sync_blobs(existing_msg, &message);
-                let should_update = (message.status == GroupReplyStatus::Done
-                  && existing_msg.status != GroupReplyStatus::Done)
-                  || message.content.len() > existing_msg.content.len()
-                  || (existing_msg.media.is_empty() && !message.media.is_empty());
+                let existing_terminal = matches!(
+                  existing_msg.status,
+                  GroupReplyStatus::Done | GroupReplyStatus::Error | GroupReplyStatus::NeedsAuth
+                );
+                let incoming_terminal = matches!(
+                  message.status,
+                  GroupReplyStatus::Done | GroupReplyStatus::Error | GroupReplyStatus::NeedsAuth
+                );
+                let should_update = if existing_terminal && !incoming_terminal {
+                  false
+                } else {
+                  (incoming_terminal && !existing_terminal)
+                    || (awaiting_relay
+                      && message.status == GroupReplyStatus::Streaming
+                      && (existing_msg.status != GroupReplyStatus::Streaming
+                        || message.content.len() >= existing_msg.content.len()))
+                    || message.content.len() > existing_msg.content.len()
+                    || (existing_msg.media.is_empty() && !message.media.is_empty())
+                };
                 if should_update {
                   *existing_msg = message;
                   changed = true;
@@ -3672,11 +3836,20 @@ impl SessionManager {
             let Some(norm_uuid) = normalize_uuid(&account_uuid) else {
               continue;
             };
+            let incoming_terminal_flag = matches!(
+              message.status,
+              GroupReplyStatus::Done | GroupReplyStatus::Error | GroupReplyStatus::NeedsAuth
+            );
+            if incoming_terminal_flag {
+              if let Ok(mut set) = self.inflight_remote_direct_ids.lock() {
+                set.remove(&message.id);
+              }
+            }
             let is_remote_hosted = provider_id.is_external()
               && locked.store.external_agents.iter().any(|e| {
                 e.account_key().provider_id == provider_id
                   && e.id == norm_uuid
-                  && Self::resolve_remote_target_for_external(&locked, e).is_some()
+                  && Self::resolve_agent_relay_target_for_external(&locked, e).is_some()
               });
             let is_recent_msg = now_ms().saturating_sub(message.created_at_ms) <= 180_000;
             if matches!(
@@ -4189,6 +4362,356 @@ impl SessionManager {
               },
             ));
           }
+          crate::self_hosted_sync::SyncEventPayload::AgentRelayPresence {
+            device_id,
+            device_name,
+            platform,
+            hosted_agent_ids,
+            updated_at_ms,
+          } => {
+            let clean_id = device_id.trim().to_string();
+            if clean_id.is_empty() || clean_id == local_device_id {
+              continue;
+            }
+            let effective_seen = updated_at_ms.min(now_ms());
+            let mut updated_presence = false;
+            match locked.remote_hosts.get_mut(&clean_id) {
+              Some(existing) => {
+                if !existing.remote_control_enabled
+                  || existing.device_name != device_name
+                  || existing.hosted_agent_ids != hosted_agent_ids
+                  || effective_seen.saturating_sub(existing.last_seen_ms) >= 60_000
+                {
+                  updated_presence = true;
+                }
+                existing.device_name = device_name;
+                existing.platform = platform;
+                existing.remote_control_enabled = true;
+                existing.hosted_agent_ids = hosted_agent_ids;
+                existing.last_seen_ms = existing.last_seen_ms.max(effective_seen);
+              }
+              None => {
+                locked.remote_hosts.insert(
+                  clean_id.clone(),
+                  crate::storage::RemoteHostPresence {
+                    device_id: clean_id,
+                    device_name,
+                    platform,
+                    remote_control_enabled: true,
+                    hosted_agent_ids,
+                    last_seen_ms: effective_seen,
+                  },
+                );
+                updated_presence = true;
+              }
+            }
+            if updated_presence {
+              changed = true;
+            }
+          }
+          crate::self_hosted_sync::SyncEventPayload::AgentRelayDirectDispatch {
+            target_device_id,
+            source_device_id,
+            provider_id,
+            account_uuid,
+            user_msg_id,
+            assistant_msg_id,
+            content,
+            attachments,
+            created_at_ms,
+          } => {
+            if !cfg!(desktop)
+              || local_device_id.is_empty()
+              || target_device_id.trim() != local_device_id
+              || source_device_id.trim() == local_device_id
+            {
+              continue;
+            }
+            if now_ms().saturating_sub(created_at_ms) > 180_000 {
+              continue;
+            }
+            let Some(norm_uuid) = normalize_uuid(&account_uuid) else {
+              continue;
+            };
+            let key = AccountKey {
+              provider_id: provider_id.clone(),
+              uuid: norm_uuid.clone(),
+            };
+            let already_exists = locked.store.cue_direct_chats.iter().any(|c| {
+              c.provider_id.as_ref().unwrap_or(&ProviderId::cue()) == &key.provider_id
+                && c.account_uuid == norm_uuid
+                && c.messages.iter().any(|m| m.id == assistant_msg_id)
+            });
+            if already_exists {
+              continue;
+            }
+            let matched_ext = locked
+              .store
+              .external_agents
+              .iter()
+              .find(|e| {
+                e.account_key() == key
+                  && e
+                    .host_device_id
+                    .as_deref()
+                    .is_none_or(|hid| hid == local_device_id)
+              })
+              .cloned();
+            let Some(ext) = matched_ext else {
+              let err_msg = GroupChatMessage {
+                id: assistant_msg_id.clone(),
+                role: "assistant".to_string(),
+                sender: Some(key.clone()),
+                sender_name: "电脑端同步".to_string(),
+                content: String::new(),
+                created_at_ms: now_ms(),
+                status: GroupReplyStatus::Error,
+                targets: Vec::new(),
+                error: Some("目标电脑未找到对应的本地 CLI / AI 成员配置".to_string()),
+                stage_label: None,
+                hop_depth: 0,
+                auto_routed_channel: None,
+                media: Vec::new(),
+                pending_approval: None,
+                remote_id: None,
+                note_actions: Vec::new(),
+                reply_to_id: None,
+                task: None,
+              };
+              Self::spawn_self_hosted_event_push(
+                app,
+                &locked.store.settings.webdav,
+                &self.self_hosted_rt,
+                "direct_message_upsert",
+                format!("{}:{}:{}", key.provider_id.as_str(), norm_uuid, assistant_msg_id),
+                crate::self_hosted_sync::SyncEventPayload::DirectMessageUpsert {
+                  provider_id: key.provider_id,
+                  account_uuid: norm_uuid,
+                  thread_url: None,
+                  message: err_msg,
+                },
+              );
+              continue;
+            };
+
+            let user_media = if attachments.is_empty() {
+              Vec::new()
+            } else {
+              Self::cache_user_upload_attachments(&locked.app_data_dir, &attachments)
+                .unwrap_or_default()
+            };
+            #[cfg(desktop)]
+            let cached_attach_note = if !user_media.is_empty() {
+              Self::format_cached_attachment_paths(
+                &locked.app_data_dir,
+                &user_media,
+                locked.store.settings.computer_use.enabled,
+              )
+            } else {
+              None
+            };
+            let pos = locked
+              .store
+              .cue_direct_chats
+              .iter()
+              .position(|c| {
+                c.provider_id.as_ref().unwrap_or(&ProviderId::cue()) == &key.provider_id
+                  && c.account_uuid == norm_uuid
+              })
+              .unwrap_or_else(|| {
+                locked.store.cue_direct_chats.push(CueDirectChatRecord {
+                  provider_id: if key.provider_id.is_cue() {
+                    None
+                  } else {
+                    Some(key.provider_id.clone())
+                  },
+                  account_uuid: norm_uuid.clone(),
+                  thread_url: None,
+                  last_remote_event_id: None,
+                  active_topic_id: None,
+                  active_topic_title: None,
+                  archived_topics: Vec::new(),
+                  messages: Vec::new(),
+                });
+                locked.store.cue_direct_chats.len() - 1
+              });
+            let clean_content = content.trim().chars().take(20000).collect::<String>();
+            let base_p = if clean_content.is_empty() && !attachments.is_empty() {
+              "请查看并处理我上传的附件。"
+            } else {
+              clean_content.as_str()
+            };
+            let mut ctx_prompt =
+              Self::build_muse_direct_prompt(&locked.store.cue_direct_chats[pos].messages, base_p);
+            if locked.store.settings.ai_note_access_enabled {
+              let note_prefix = note_agent::build_note_index_prompt(&locked.store.notes);
+              let base_user = ctx_prompt.take().unwrap_or_else(|| base_p.to_string());
+              ctx_prompt = Some(format!("{note_prefix}\n\n{base_user}"));
+            }
+            #[cfg(desktop)]
+            if let Some(ref attach_note) = cached_attach_note {
+              let base_user = ctx_prompt.take().unwrap_or_else(|| base_p.to_string());
+              ctx_prompt = Some(format!("{base_user}\n\n{attach_note}"));
+            }
+            let now_ts = now_ms();
+            let user_msg = GroupChatMessage {
+              id: user_msg_id.clone(),
+              role: "user".to_string(),
+              sender: None,
+              sender_name: "我（移动端）".to_string(),
+              content: clean_content.clone(),
+              created_at_ms: created_at_ms.min(now_ts),
+              status: GroupReplyStatus::Done,
+              targets: vec![key.clone()],
+              error: None,
+              stage_label: None,
+              hop_depth: 0,
+              auto_routed_channel: None,
+              media: user_media,
+              pending_approval: None,
+              remote_id: None,
+              note_actions: Vec::new(),
+              reply_to_id: None,
+              task: None,
+            };
+            let assistant_msg = GroupChatMessage {
+              id: assistant_msg_id.clone(),
+              role: "assistant".to_string(),
+              sender: Some(key.clone()),
+              sender_name: ext.name.clone(),
+              content: String::new(),
+              created_at_ms: now_ts,
+              status: GroupReplyStatus::Sending,
+              targets: Vec::new(),
+              error: None,
+              stage_label: Some("收到移动端同步请求，正在执行…".to_string()),
+              hop_depth: 0,
+              auto_routed_channel: None,
+              media: Vec::new(),
+              pending_approval: None,
+              remote_id: None,
+              note_actions: Vec::new(),
+              reply_to_id: None,
+              task: None,
+            };
+            let msgs = &mut locked.store.cue_direct_chats[pos].messages;
+            msgs.push(user_msg);
+            msgs.push(assistant_msg);
+            changed = true;
+            pending_dispatches.push(PendingRemoteDirectDispatch {
+              key,
+              ext,
+              content: clean_content,
+              attachments,
+              context_prompt: ctx_prompt,
+              user_msg_id,
+              assistant_msg_id,
+            });
+          }
+          crate::self_hosted_sync::SyncEventPayload::AgentRelayGroupDispatch {
+            target_device_id,
+            source_device_id,
+            group_id,
+            member_key,
+            msg_id,
+            user_msg_id: _,
+            system_section,
+            user_section,
+            full_prompt,
+            attachments,
+            created_at_ms,
+          } => {
+            if !cfg!(desktop)
+              || local_device_id.is_empty()
+              || target_device_id.trim() != local_device_id
+              || source_device_id.trim() == local_device_id
+            {
+              continue;
+            }
+            if now_ms().saturating_sub(created_at_ms) > 180_000 {
+              continue;
+            }
+            let matched_ext = locked
+              .store
+              .external_agents
+              .iter()
+              .find(|e| {
+                e.account_key() == member_key
+                  && e
+                    .host_device_id
+                    .as_deref()
+                    .is_none_or(|hid| hid == local_device_id)
+              })
+              .cloned();
+            let Some(ext) = matched_ext else {
+              let err_msg = GroupChatMessage {
+                id: msg_id.clone(),
+                role: "assistant".to_string(),
+                sender: Some(member_key.clone()),
+                sender_name: "电脑端同步".to_string(),
+                content: String::new(),
+                created_at_ms: now_ms(),
+                status: GroupReplyStatus::Error,
+                targets: Vec::new(),
+                error: Some("目标电脑未找到对应的本地 CLI / AI 成员配置".to_string()),
+                stage_label: None,
+                hop_depth: 0,
+                auto_routed_channel: None,
+                media: Vec::new(),
+                pending_approval: None,
+                remote_id: None,
+                note_actions: Vec::new(),
+                reply_to_id: None,
+                task: None,
+              };
+              Self::spawn_self_hosted_event_push(
+                app,
+                &locked.store.settings.webdav,
+                &self.self_hosted_rt,
+                "group_message_upsert",
+                format!("{}:{}", group_id, msg_id),
+                crate::self_hosted_sync::SyncEventPayload::GroupMessageUpsert {
+                  group_id,
+                  message: err_msg,
+                },
+              );
+              continue;
+            };
+            pending_group_relays.push(PendingAgentRelayGroupDispatch {
+              group_id,
+              member_key,
+              ext,
+              msg_id,
+              system_section,
+              user_section,
+              full_prompt,
+              attachments,
+            });
+          }
+          crate::self_hosted_sync::SyncEventPayload::AgentRelayCancel {
+            target_device_id,
+            source_device_id,
+            provider_id,
+            account_uuid,
+            msg_id,
+          } => {
+            if !cfg!(desktop)
+              || local_device_id.is_empty()
+              || target_device_id.trim() != local_device_id
+              || source_device_id.trim() == local_device_id
+            {
+              continue;
+            }
+            if let Some(norm_uuid) = normalize_uuid(&account_uuid) {
+              pending_cancels.push((
+                AccountKey {
+                  provider_id,
+                  uuid: norm_uuid,
+                },
+                msg_id,
+              ));
+            }
+          }
         }
       }
 
@@ -4218,6 +4741,167 @@ impl SessionManager {
     if let Some(snap) = snap_opt {
       self.emit_snapshot(app, &snap);
     }
+    for (msg_id, relay_res) in pending_group_relay_results {
+      if let Ok(mut map) = self.remote_group_relay_waiters.lock() {
+        if let Some(tx) = map.remove(&msg_id) {
+          let _ = tx.send(relay_res);
+        }
+      }
+    }
+    #[cfg(desktop)]
+    for relay in pending_group_relays {
+      let mgr_gr = Arc::clone(self);
+      let app_gr = app.clone();
+      tauri::async_runtime::spawn(async move {
+        let (webdav_cfg, app_data_dir) = {
+          let locked = mgr_gr.inner.lock().await;
+          (
+            locked.store.settings.webdav.clone(),
+            locked.app_data_dir.clone(),
+          )
+        };
+        let (prog_tx, mut prog_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let app_stream = app_gr.clone();
+        let cfg_stream = webdav_cfg.clone();
+        let rt_stream = Arc::clone(&mgr_gr.self_hosted_rt);
+        let gid_stream = relay.group_id.clone();
+        let mid_stream = relay.msg_id.clone();
+        let key_stream = relay.member_key.clone();
+        let name_stream = relay.ext.name.clone();
+        let stream_handle = tauri::async_runtime::spawn(async move {
+          let mut last_push = 0u64;
+          while let Some(partial) = prog_rx.recv().await {
+            let now = now_ms();
+            if now.saturating_sub(last_push) < 2000 {
+              continue;
+            }
+            last_push = now;
+            let msg = GroupChatMessage {
+              id: mid_stream.clone(),
+              role: "assistant".to_string(),
+              sender: Some(key_stream.clone()),
+              sender_name: name_stream.clone(),
+              content: partial,
+              created_at_ms: now,
+              status: GroupReplyStatus::Streaming,
+              targets: Vec::new(),
+              error: None,
+              stage_label: Some("电脑端输出中…".to_string()),
+              hop_depth: 0,
+              auto_routed_channel: None,
+              media: Vec::new(),
+              pending_approval: None,
+              remote_id: None,
+              note_actions: Vec::new(),
+              reply_to_id: None,
+              task: None,
+            };
+            Self::spawn_self_hosted_event_push(
+              &app_stream,
+              &cfg_stream,
+              &rt_stream,
+              "group_message_upsert",
+              format!("{}:{}", gid_stream, mid_stream),
+              crate::self_hosted_sync::SyncEventPayload::GroupMessageUpsert {
+                group_id: gid_stream.clone(),
+                message: msg,
+              },
+            );
+          }
+        });
+
+        let exec_res = match relay.ext.kind {
+          ExternalAgentKind::LocalCli => {
+            let mut cli_prompt = relay.full_prompt.clone();
+            if !relay.attachments.is_empty() {
+              if let Ok(cached_media) =
+                Self::cache_user_upload_attachments(&app_data_dir, &relay.attachments)
+              {
+                if let Some(note) =
+                  Self::format_cached_attachment_paths(&app_data_dir, &cached_media, false)
+                {
+                  cli_prompt = format!("{cli_prompt}\n\n{note}");
+                }
+              }
+            }
+            group_transport::execute_local_cli_turn(&relay.ext, &cli_prompt, |partial| {
+              let _ = prog_tx.send(partial);
+            })
+            .await
+          }
+          ExternalAgentKind::OpenaiApi => {
+            group_transport::execute_openai_api_turn_with_attachments(
+              &relay.ext,
+              &relay.system_section,
+              &relay.user_section,
+              &relay.attachments,
+              |partial| {
+                let _ = prog_tx.send(partial);
+              },
+            )
+            .await
+          }
+        };
+        drop(prog_tx);
+        let _ = stream_handle.await;
+
+        let final_msg = match exec_res {
+          Ok(final_text) => GroupChatMessage {
+            id: relay.msg_id.clone(),
+            role: "assistant".to_string(),
+            sender: Some(relay.member_key.clone()),
+            sender_name: relay.ext.name.clone(),
+            content: final_text,
+            created_at_ms: now_ms(),
+            status: GroupReplyStatus::Done,
+            targets: Vec::new(),
+            error: None,
+            stage_label: None,
+            hop_depth: 0,
+            auto_routed_channel: None,
+            media: Vec::new(),
+            pending_approval: None,
+            remote_id: None,
+            note_actions: Vec::new(),
+            reply_to_id: None,
+            task: None,
+          },
+          Err(err_text) => GroupChatMessage {
+            id: relay.msg_id.clone(),
+            role: "assistant".to_string(),
+            sender: Some(relay.member_key.clone()),
+            sender_name: relay.ext.name.clone(),
+            content: String::new(),
+            created_at_ms: now_ms(),
+            status: GroupReplyStatus::Error,
+            targets: Vec::new(),
+            error: Some(err_text),
+            stage_label: None,
+            hop_depth: 0,
+            auto_routed_channel: None,
+            media: Vec::new(),
+            pending_approval: None,
+            remote_id: None,
+            note_actions: Vec::new(),
+            reply_to_id: None,
+            task: None,
+          },
+        };
+        Self::spawn_self_hosted_event_push(
+          &app_gr,
+          &webdav_cfg,
+          &mgr_gr.self_hosted_rt,
+          "group_message_upsert",
+          format!("{}:{}", relay.group_id, relay.msg_id),
+          crate::self_hosted_sync::SyncEventPayload::GroupMessageUpsert {
+            group_id: relay.group_id,
+            message: final_msg,
+          },
+        );
+      });
+    }
+    #[cfg(not(desktop))]
+    let _ = pending_group_relays;
     for (ap_id, decision) in pending_approvals {
       crate::desktop_tools::resolve_pending_desktop_approval(&ap_id, &decision);
     }
