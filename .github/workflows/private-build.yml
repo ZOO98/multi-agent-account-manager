@@ -2,12 +2,24 @@ name: Private Build (Windows + Android)
 
 on:
   workflow_dispatch:
+    inputs:
+      build_windows:
+        description: Build Windows (Test + EXE + NSIS)
+        type: boolean
+        default: true
+        required: false
+      build_android:
+        description: Build Standalone Android APK
+        type: boolean
+        default: true
+        required: false
 
 permissions:
   contents: read
 
 jobs:
   windows:
+    if: ${{ inputs.build_windows != false }}
     name: Windows (Test + EXE + NSIS)
     runs-on: windows-2025
     timeout-minutes: 70
@@ -43,7 +55,8 @@ jobs:
           if-no-files-found: error
 
   android:
-    name: Android (arm64-v8a Release APK)
+    if: ${{ inputs.build_android != false }}
+    name: Android Standalone (arm64-v8a Release APK)
     runs-on: ubuntu-24.04
     timeout-minutes: 70
     env:
@@ -93,7 +106,7 @@ jobs:
           for key in ("app_name", "main_activity_title"):
               txt = re.sub(
                   rf'(<string name="{key}">)[^<]*(</string>)',
-                  r'\1Diehao\2',
+                  r'\1Diehao Private\2',
                   txt,
               )
           en_strings.write_text(txt, encoding="utf-8")
@@ -103,17 +116,26 @@ jobs:
           for key in ("app_name", "main_activity_title"):
               zh_txt = re.sub(
                   rf'(<string name="{key}">)[^<]*(</string>)',
-                  r'\1叠号\2',
+                  r'\1叠号·私享\2',
                   zh_txt,
               )
           (zh_dir / "strings.xml").write_text(zh_txt, encoding="utf-8")
           PY
-      - name: Pin Android compileSdk/targetSdk to 36
+      - name: Configure standalone applicationId and SDK 36
         run: |
           python3 - <<'PY'
           import pathlib, re
           p = pathlib.Path("src-tauri/gen/android/app/build.gradle.kts")
           txt = p.read_text(encoding="utf-8")
+          updated, n = re.subn(
+              r'\bapplicationId\s*=\s*"[^"]+"',
+              'applicationId = "com.ldjx.accountmanager.private"',
+              txt,
+              count=1,
+          )
+          if n != 1:
+              raise SystemExit(f"Expected to replace applicationId once, replaced {n} times")
+          txt = updated
           txt = re.sub(r"\bcompileSdk\s*=\s*\d+", "compileSdk = 36", txt)
           txt = re.sub(r"\btargetSdk\s*=\s*\d+", "targetSdk = 36", txt)
           if "isMinifyEnabled = true" not in txt:
@@ -135,6 +157,8 @@ jobs:
       - name: Build release APK
         env:
           DIEHAO_BOOTSTRAP_SYNC_B64: ${{ secrets.DIEHAO_BOOTSTRAP_SYNC_B64 }}
+          DIEHAO_ANDROID_LABEL_ZH: 叠号·私享
+          DIEHAO_ANDROID_LABEL_EN: Diehao Private
         run: |
           ok=0
           for attempt in 1 2 3; do
@@ -172,9 +196,12 @@ jobs:
             --v3-signing-enabled true \
             --out "$RUNNER_TEMP/diehao-android-arm64-release.apk" \
             "$aligned"
-      - name: Verify APK signature and 16KB alignment
+      - name: Verify APK signature, packageId, and 16KB alignment
         run: |
           apk="$RUNNER_TEMP/diehao-android-arm64-release.apk"
+          badging=$("$ANDROID_HOME/build-tools/$BUILD_TOOLS/aapt2" dump badging "$apk")
+          echo "$badging" | head -n 5
+          echo "$badging" | grep -q "package: name='com.ldjx.accountmanager.private'"
           verify_out=$("$ANDROID_HOME/build-tools/$BUILD_TOOLS/apksigner" verify --min-sdk-version 23 --verbose "$apk")
           echo "$verify_out"
           echo "$verify_out" | grep -q "Verified using v1 scheme (JAR signing): true"
@@ -202,6 +229,6 @@ jobs:
           PY
       - uses: actions/upload-artifact@v7
         with:
-          name: android-arm64-release
+          name: android-private-arm64-release
           path: ${{ runner.temp }}/diehao-android-arm64-release.apk
           if-no-files-found: error
