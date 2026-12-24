@@ -997,6 +997,29 @@ pub fn diehao_tools_to_mcp_list() -> Vec<Value> {
       }
     }),
     json!({
+      "name": "diehao_send_file",
+      "description": "将本机文件（文档/图片/日志/压缩包等，单文件≤50MB，最多6个）发送到叠号群聊或指定 AI 账号。发往群聊时静默投递为可下载文件卡片并自动加密同步到手机端（≤14MB 跨端直传），不会触发群聊死循环；发往指定账号时直接上传附件并提交给该账号分析。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "file_paths": {
+            "type": "array",
+            "items": { "type": "string" },
+            "description": "必填，本机文件绝对路径列表（最多 6 个，单文件不超过 50MB）。"
+          },
+          "group_id": { "type": "string", "description": "可选，目标群聊 ID（静默投递文件到群聊，不触发新回复）。" },
+          "group_name": { "type": "string", "description": "可选，按目标群聊名称匹配。" },
+          "account_uuid": { "type": "string", "description": "可选，目标账号 UUID（将文件上传发送给该 AI 账号）。" },
+          "alias": { "type": "string", "description": "可选，按目标账号别名匹配（如 源氏）。" },
+          "provider_id": { "type": "string", "description": "可选，按平台筛选目标账号（如 muse）。" },
+          "caption": { "type": "string", "description": "可选，附带的文字说明或给目标账号的提示词。" },
+          "sender_name": { "type": "string", "description": "可选，群聊文件投递显示的发送者名称（默认「本机文件投递」）。" },
+          "wait_timeout_secs": { "type": "number", "description": "可选，发往单个 AI 账号时的等待秒数（默认 0 异步返回 task_id，最大 600）。" }
+        },
+        "required": ["file_paths"]
+      }
+    }),
+    json!({
       "name": "diehao_list_notes",
       "description": "搜索或列出叠号笔记本中的笔记条目。",
       "inputSchema": {
@@ -1234,14 +1257,11 @@ fn resolve_target_account<'a>(
   Ok(candidates[0])
 }
 
-fn load_local_attachments_for_mcp(
-  args: &Value,
-) -> Result<Option<Vec<crate::protocol_client::DirectUploadAttachment>>, String> {
-  let Some(arr) = args.get("attachment_paths").and_then(|v| v.as_array()) else {
-    return Ok(None);
-  };
+fn load_local_attachments_from_array(
+  arr: &[Value],
+) -> Result<Vec<crate::protocol_client::DirectUploadAttachment>, String> {
   if arr.is_empty() {
-    return Ok(None);
+    return Ok(Vec::new());
   }
   if arr.len() > 6 {
     return Err("单次最多附加 6 个文件".to_string());
@@ -1252,7 +1272,7 @@ fn load_local_attachments_for_mcp(
       .as_str()
       .map(str::trim)
       .filter(|s| !s.is_empty())
-      .ok_or_else(|| "attachment_paths 中包含空路径".to_string())?;
+      .ok_or_else(|| "文件路径列表中包含空路径".to_string())?;
     let path = std::path::Path::new(raw_path);
     if !path.is_file() {
       return Err(format!("附件文件不存在或不是普通文件: {raw_path}"));
@@ -1278,7 +1298,23 @@ fn load_local_attachments_for_mcp(
       extracted_text: None,
     });
   }
-  Ok(Some(out))
+  Ok(out)
+}
+
+fn load_local_attachments_for_mcp(
+  args: &Value,
+) -> Result<Option<Vec<crate::protocol_client::DirectUploadAttachment>>, String> {
+  let Some(arr) = args
+    .get("attachment_paths")
+    .or_else(|| args.get("file_paths"))
+    .and_then(|v| v.as_array())
+  else {
+    return Ok(None);
+  };
+  if arr.is_empty() {
+    return Ok(None);
+  }
+  Ok(Some(load_local_attachments_from_array(arr)?))
 }
 
 fn is_reply_in_flight(status: GroupReplyStatus) -> bool {
@@ -1792,6 +1828,150 @@ async fn execute_diehao_mcp_tool_with_exclude(
           "status": "submitted",
           "group_id": group_id,
           "group_name": group_name,
+        }));
+      }
+      let deadline = tokio::time::Instant::now() + Duration::from_secs(wait_secs);
+      loop {
+        let cur = snapshot_task_result(app, mgr, &rec).await;
+        if cur.get("done").and_then(|v| v.as_bool()).unwrap_or(false)
+          || tokio::time::Instant::now() >= deadline
+        {
+          return Ok(cur);
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+      }
+    }
+    "diehao_send_file" => {
+      let attachments = load_local_attachments_for_mcp(args)?
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| "缺少必填参数 file_paths（至少提供 1 个本地文件绝对路径）".to_string())?;
+      let caption = args
+        .get("caption")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+      let has_group_target = args
+        .get("group_id")
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| !s.trim().is_empty())
+        || args
+          .get("group_name")
+          .and_then(|v| v.as_str())
+          .is_some_and(|s| !s.trim().is_empty());
+      let has_account_target = args
+        .get("account_uuid")
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| !s.trim().is_empty())
+        || args
+          .get("alias")
+          .and_then(|v| v.as_str())
+          .is_some_and(|s| !s.trim().is_empty())
+        || args
+          .get("provider_id")
+          .and_then(|v| v.as_str())
+          .is_some_and(|s| !s.trim().is_empty());
+      if !has_group_target && !has_account_target {
+        return Err("请指定目标群聊（group_id/group_name）或目标账号（alias/account_uuid/provider_id）".to_string());
+      }
+      if has_group_target {
+        let snap = mgr.get_snapshot().await;
+        let group = resolve_target_group_for_mcp(&snap.group_chats, args)?;
+        let gid = group.id.clone();
+        let gname = group.name.clone();
+        let sender_name = args
+          .get("sender_name")
+          .and_then(|v| v.as_str())
+          .unwrap_or("本机文件投递");
+        let (msg_id, media) = mgr
+          .deliver_local_files_to_group(app, &gid, sender_name, caption, attachments)
+          .await?;
+        return Ok(json!({
+          "ok": true,
+          "mode": "group_silent_deliver",
+          "group_id": gid,
+          "group_name": gname,
+          "message_id": msg_id,
+          "files": media_items_to_mcp_json(app, &media),
+        }));
+      }
+      let snap_before = mgr.get_snapshot().await;
+      let acc = resolve_target_account(
+        &snap_before.accounts,
+        args.get("account_uuid").and_then(|v| v.as_str()),
+        args.get("alias").and_then(|v| v.as_str()),
+        args.get("provider_id").and_then(|v| v.as_str()),
+      )?
+      .clone();
+      let pid = acc.provider_id.as_str().to_string();
+      let prompt = if caption.is_empty() {
+        "请查看我发送的本地文件。"
+      } else {
+        caption
+      };
+      let prev_ids: std::collections::HashSet<String> = snap_before
+        .cue_direct_chats
+        .iter()
+        .find(|c| {
+          c.provider_id
+            .as_ref()
+            .map(|p| p.as_str())
+            .unwrap_or("cue")
+            == pid
+            && c.account_uuid == acc.uuid
+        })
+        .map(|c| c.messages.iter().map(|m| m.id.clone()).collect())
+        .unwrap_or_default();
+      let snap_after = mgr
+        .send_direct_message(app, &pid, &acc.uuid, prompt, Some(attachments))
+        .await?;
+      let assistant_msg_id = snap_after
+        .cue_direct_chats
+        .iter()
+        .find(|c| {
+          c.provider_id
+            .as_ref()
+            .map(|p| p.as_str())
+            .unwrap_or("cue")
+            == pid
+            && c.account_uuid == acc.uuid
+        })
+        .and_then(|c| {
+          c.messages
+            .iter()
+            .rev()
+            .find(|m| m.role != "user" && !prev_ids.contains(&m.id))
+            .or_else(|| c.messages.iter().rev().find(|m| m.role != "user"))
+            .map(|m| m.id.clone())
+        })
+        .ok_or_else(|| "文件已发送但未找到回复消息记录".to_string())?;
+      let task_id = format!("mcp_{}", uuid::Uuid::new_v4().simple());
+      let rec = LocalMcpTaskRecord {
+        task_id: task_id.clone(),
+        kind: "direct".to_string(),
+        provider_id: pid,
+        account_uuid: acc.uuid.clone(),
+        account_alias: acc.alias.clone(),
+        group_id: String::new(),
+        user_msg_id: String::new(),
+        assistant_msg_id,
+        created_at_ms: now_epoch_ms(),
+      };
+      store_mcp_task(tasks, rec.clone()).await;
+      let wait_secs = args
+        .get("wait_timeout_secs")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0)
+        .min(600);
+      if wait_secs == 0 {
+        return Ok(json!({
+          "ok": true,
+          "mode": "direct_upload",
+          "task_id": task_id,
+          "account": {
+            "provider_id": rec.provider_id,
+            "account_uuid": rec.account_uuid,
+            "alias": rec.account_alias,
+          }
         }));
       }
       let deadline = tokio::time::Instant::now() + Duration::from_secs(wait_secs);
@@ -3122,7 +3302,7 @@ mod tests {
   #[test]
   fn diehao_mcp_tools_list_and_account_sanitization() {
     let tools = diehao_tools_to_mcp_list();
-    assert_eq!(tools.len(), 20);
+    assert_eq!(tools.len(), 21);
     for expected in [
       "diehao_list_proxies",
       "diehao_test_proxy_pool",
@@ -3138,6 +3318,7 @@ mod tests {
       "diehao_get_task",
       "diehao_list_groups",
       "diehao_send_group",
+      "diehao_send_file",
       "diehao_list_notes",
       "diehao_upsert_note",
       "diehao_studio_list_projects",
