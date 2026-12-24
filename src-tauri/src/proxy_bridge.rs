@@ -10,11 +10,13 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::RwLock;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
-const POOL_FAILOVER_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const POOL_FAILOVER_CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
+const POOL_FIRST_BYTE_TIMEOUT: Duration = Duration::from_secs(5);
+const POOL_CLIENT_FIRST_FLIGHT_WAIT: Duration = Duration::from_millis(800);
 const PROXY_CONNECT_READ_TIMEOUT: Duration = Duration::from_secs(18);
 const MAX_HEADER_BYTES: usize = 32 * 1024;
 const POOL_FAIL_THRESHOLD: u8 = 2;
-const POOL_COOLDOWN: Duration = Duration::from_secs(60);
+const POOL_COOLDOWN: Duration = Duration::from_secs(90);
 
 struct BridgeEntry {
   local_url: url::Url,
@@ -219,6 +221,18 @@ impl PoolRouteState {
       let idx = (start + offset) % len;
       if self.cooldown_until[idx].is_none() {
         out.push(idx);
+      }
+    }
+    if out.is_empty() {
+      // Half-open fallback: if every node is cooling down, probe the soonest-to-recover node
+      // instead of hard-failing the entire pool for the full cooldown window.
+      if let Some((best_idx, _)) = self
+        .cooldown_until
+        .iter()
+        .enumerate()
+        .min_by_key(|(_, until)| until.unwrap_or(now))
+      {
+        out.push(best_idx);
       }
     }
     out
@@ -1634,38 +1648,166 @@ async fn handle_pool_client(mut client: TcpStream, state: Arc<RwLock<PoolRouteSt
 
   let capped_candidates: Vec<usize> = candidates.into_iter().take(4).collect();
   let total_candidates = capped_candidates.len();
+  let is_connect = method.eq_ignore_ascii_case("CONNECT");
+  let mut client_200_sent = false;
+  let mut buffered_client_flight: Option<Vec<u8>> = if !extra_bytes.is_empty() {
+    Some(extra_bytes.to_vec())
+  } else {
+    None
+  };
+
   for (pos, idx) in capped_candidates.into_iter().enumerate() {
     let Some(upstream) = proxies_snapshot.get(idx) else {
       continue;
     };
-    let attempt_timeout = if pos + 1 < total_candidates {
+    let has_more = pos + 1 < total_candidates;
+    let connect_timeout = if has_more {
       POOL_FAILOVER_CONNECT_TIMEOUT
     } else {
       CONNECT_TIMEOUT
     };
+    let first_byte_timeout = if has_more {
+      POOL_FIRST_BYTE_TIMEOUT
+    } else {
+      CONNECT_TIMEOUT
+    };
+
     let res = tokio::time::timeout(
-      attempt_timeout,
+      connect_timeout,
       connect_upstream_for_request(upstream, head_str, method, target, version),
     )
     .await;
-    match res {
-      Ok(Ok((remote, send_200, extra_downstream))) => {
+    let Ok(Ok((mut remote, send_200, extra_downstream))) = res else {
+      let mut guard = state.write().await;
+      guard.mark_failure(idx);
+      continue;
+    };
+
+    if is_connect {
+      if send_200 && !client_200_sent {
+        if let Err(err) = client
+          .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+          .await
+        {
+          return Err(format!("响应本地 CONNECT 失败: {err}"));
+        }
+        client_200_sent = true;
+      }
+
+      // Buffer the client's first flight (e.g. TLS ClientHello) so that if a local
+      // sing-box/mixed proxy optimistically returned 200 Connection Established before
+      // dialing a dead/blackholed remote node, we detect the hang/EOF on the first
+      // server byte and transparently replay ClientHello onto the next healthy node.
+      if buffered_client_flight.is_none() {
+        let mut first_buf = vec![0u8; 4096];
+        match tokio::time::timeout(POOL_CLIENT_FIRST_FLIGHT_WAIT, client.read(&mut first_buf)).await
+        {
+          Ok(Ok(n)) if n > 0 => {
+            first_buf.truncate(n);
+            buffered_client_flight = Some(first_buf);
+          }
+          Ok(Ok(_)) | Ok(Err(_)) => {
+            return Ok(());
+          }
+          Err(_) => {
+            // Rare server-speaks-first protocol: fall back to direct bidirectional tunnel.
+            {
+              let mut guard = state.write().await;
+              guard.mark_success(idx);
+            }
+            return finish_tunnel(client, remote, false, extra_downstream, &[]).await;
+          }
+        }
+      }
+
+      if let Some(ref first_flight) = buffered_client_flight {
+        if tokio::time::timeout(connect_timeout, remote.write_all(first_flight))
+          .await
+          .ok()
+          .and_then(|r| r.ok())
+          .is_none()
         {
           let mut guard = state.write().await;
-          guard.mark_success(idx);
+          guard.mark_failure(idx);
+          continue;
         }
-        return finish_tunnel(client, remote, send_200, extra_downstream, extra_bytes).await;
       }
-      Ok(Err(_)) | Err(_) => {
+
+      let first_down = if !extra_downstream.is_empty() {
+        Ok(extra_downstream)
+      } else {
+        let mut down_buf = vec![0u8; 4096];
+        match tokio::time::timeout(first_byte_timeout, remote.read(&mut down_buf)).await {
+          Ok(Ok(n)) if n > 0 => {
+            down_buf.truncate(n);
+            Ok(down_buf)
+          }
+          _ => Err(()),
+        }
+      };
+
+      match first_down {
+        Ok(initial_downstream) => {
+          {
+            let mut guard = state.write().await;
+            guard.mark_success(idx);
+          }
+          return finish_tunnel(client, remote, false, initial_downstream, &[]).await;
+        }
+        Err(()) => {
+          let mut guard = state.write().await;
+          guard.mark_failure(idx);
+          continue;
+        }
+      }
+    } else {
+      if !extra_bytes.is_empty()
+        && tokio::time::timeout(connect_timeout, remote.write_all(extra_bytes))
+          .await
+          .ok()
+          .and_then(|r| r.ok())
+          .is_none()
+      {
         let mut guard = state.write().await;
         guard.mark_failure(idx);
+        continue;
+      }
+
+      let first_down = if !extra_downstream.is_empty() {
+        Ok(extra_downstream)
+      } else {
+        let mut down_buf = vec![0u8; 4096];
+        match tokio::time::timeout(first_byte_timeout, remote.read(&mut down_buf)).await {
+          Ok(Ok(n)) if n > 0 => {
+            down_buf.truncate(n);
+            Ok(down_buf)
+          }
+          _ => Err(()),
+        }
+      };
+
+      match first_down {
+        Ok(initial_downstream) => {
+          {
+            let mut guard = state.write().await;
+            guard.mark_success(idx);
+          }
+          return finish_tunnel(client, remote, false, initial_downstream, &[]).await;
+        }
+        Err(()) => {
+          let mut guard = state.write().await;
+          guard.mark_failure(idx);
+          continue;
+        }
       }
     }
   }
 
-  let _ = client
-    .write_all(b"HTTP/1.1 502 Bad Gateway\r\nX-Proxy-Pool-Error: failover-exhausted\r\n\r\n")
-    .await;
+  if !client_200_sent {
+    let _ = client
+      .write_all(b"HTTP/1.1 502 Bad Gateway\r\nX-Proxy-Pool-Error: failover-exhausted\r\n\r\n")
+      .await;
+  }
   Err("代理池节点连接全部失败，已阻止直连".to_string())
 }
 
@@ -1800,6 +1942,57 @@ mod tests {
       .unwrap();
     let (fail_resp, fail_end) = read_http_head(&mut blocked_stream).await.unwrap();
     assert!(std::str::from_utf8(&fail_resp[..fail_end]).unwrap().contains("502"));
+  }
+
+  #[tokio::test]
+  async fn pool_router_fails_over_when_optimistic_connect_drops_first_byte() {
+    // Simulate a local sing-box/mixed proxy that optimistically replies 200 Connection
+    // Established immediately, then EOFs/drops the tunnel when the remote node is dead.
+    let blackhole_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let blackhole_addr = blackhole_listener.local_addr().unwrap();
+    let blackhole_hit = Arc::new(AtomicBool::new(false));
+    let blackhole_hit_srv = Arc::clone(&blackhole_hit);
+    tokio::spawn(async move {
+      if let Ok((mut sock, _)) = blackhole_listener.accept().await {
+        blackhole_hit_srv.store(true, Ordering::SeqCst);
+        let _ = read_http_head(&mut sock).await;
+        let _ = sock
+          .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+          .await;
+        let mut junk = [0u8; 64];
+        let _ = sock.read(&mut junk).await;
+        // Close immediately without returning a single remote byte (simulating dead outbound)
+      }
+    });
+
+    let live_addr = spawn_mock_socks5(None).await;
+    let blackhole_url = url::Url::parse(&format!("http://{blackhole_addr}")).unwrap();
+    let live_url = url::Url::parse(&format!("socks5://{live_addr}")).unwrap();
+    assert_eq!(hash_pool_node_index("acc-optimistic-1", 2), 0);
+
+    let local_pool = resolve_pool_http_proxy(
+      "acc-optimistic-1",
+      "pool-optimistic",
+      vec![blackhole_url, live_url],
+      None,
+      false,
+    )
+    .unwrap();
+
+    let mut stream = TcpStream::connect(format!("127.0.0.1:{}", local_pool.port().unwrap()))
+      .await
+      .unwrap();
+    stream
+      .write_all(b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
+      .await
+      .unwrap();
+    let (resp, end) = read_http_head(&mut stream).await.unwrap();
+    assert!(std::str::from_utf8(&resp[..end]).unwrap().contains("200"));
+    stream.write_all(b"PING").await.unwrap();
+    let mut pong = [0u8; 4];
+    stream.read_exact(&mut pong).await.unwrap();
+    assert_eq!(&pong, b"PONG");
+    assert!(blackhole_hit.load(Ordering::SeqCst));
   }
 
   #[tokio::test]
