@@ -607,6 +607,7 @@
         Some(false),
         Some(false),
         Some("data:image/png;base64,iVBORw0KGgo=".to_string()),
+        Some("你是自定义测试管家".to_string()),
       )
       .await
       .expect("create api agent");
@@ -614,6 +615,10 @@
     assert_eq!(
       api_snap.external_agents[0].avatar_url.as_deref(),
       Some("data:image/png;base64,iVBORw0KGgo=")
+    );
+    assert_eq!(
+      api_snap.external_agents[0].system_prompt.as_deref(),
+      Some("你是自定义测试管家")
     );
     let api_key = api_snap.external_agents[0].account_key();
 
@@ -632,6 +637,7 @@
         None,
         None,
         Some("https://example.com/cli.png".to_string()),
+        None,
       )
       .await
       .expect("create cli agent");

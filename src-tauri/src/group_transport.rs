@@ -42,6 +42,7 @@ pub fn normalize_external_agent_input(
   supports_vision: bool,
   enable_computer_use: bool,
   avatar_url: Option<&str>,
+  system_prompt: Option<&str>,
   created_at_ms: Option<u64>,
 ) -> Result<ExternalAgentRecord, String> {
   let clean_id = match id.map(str::trim).filter(|s| !s.is_empty()) {
@@ -53,6 +54,7 @@ pub fn normalize_external_agent_input(
     return Err("成员名称不能为空".to_string());
   }
   let clean_avatar_url = crate::storage::normalize_external_agent_avatar_url(avatar_url)?;
+  let clean_system_prompt = crate::storage::normalize_external_agent_system_prompt(system_prompt);
 
   match kind {
     ExternalAgentKind::OpenaiApi => {
@@ -96,6 +98,7 @@ pub fn normalize_external_agent_input(
         host_device_id: None,
         host_device_name: None,
         avatar_url: clean_avatar_url,
+        system_prompt: clean_system_prompt,
       })
     }
     ExternalAgentKind::LocalCli => {
@@ -136,6 +139,7 @@ pub fn normalize_external_agent_input(
         host_device_id: None,
         host_device_name: None,
         avatar_url: clean_avatar_url,
+        system_prompt: clean_system_prompt,
       })
     }
   }
@@ -451,7 +455,7 @@ where
     .http1_only()
     .tcp_nodelay(true)
     .connect_timeout(Duration::from_secs(15))
-    .timeout(Duration::from_secs(120))
+    .timeout(Duration::from_secs(300))
     .build()
     .map_err(|e| format!("初始化 API HTTP 客户端失败: {e}"))?;
 
@@ -493,7 +497,7 @@ where
         .tcp_nodelay(true)
         .pool_max_idle_per_host(0)
         .connect_timeout(Duration::from_secs(15))
-        .timeout(Duration::from_secs(120))
+        .timeout(Duration::from_secs(300))
         .build()
         .map_err(|e| format!("初始化 HTTP/1.1 API 客户端失败: {e}"))?;
       build_req(&fresh_cli)
@@ -1558,6 +1562,7 @@ mod tests {
       false,
       None,
       None,
+      None,
     );
     assert!(bad_url.is_err());
 
@@ -1575,6 +1580,7 @@ mod tests {
       true,
       true,
       Some("data:image/png;base64,iVBORw0KGgo="),
+      Some("你是测试管家"),
       None,
     )
     .expect("localhost http should succeed");
@@ -1582,6 +1588,7 @@ mod tests {
     assert!(local_ok.supports_vision);
     assert!(local_ok.enable_computer_use);
     assert_eq!(local_ok.avatar_url.as_deref(), Some("data:image/png;base64,iVBORw0KGgo="));
+    assert_eq!(local_ok.system_prompt.as_deref(), Some("你是测试管家"));
     assert_eq!(
       super::build_openai_models_endpoint(&local_ok.base_url).unwrap(),
       "http://127.0.0.1:11434/v1/models"
@@ -1606,6 +1613,7 @@ mod tests {
       false,
       Some("https://example.com/cli-avatar.png"),
       None,
+      None,
     )
     .expect("cli agent should succeed");
     assert_eq!(cli_ok.command, "claude");
@@ -1627,6 +1635,7 @@ mod tests {
       false,
       Some("data:image/svg+xml;base64,PHN2Zz48L3N2Zz4="),
       None,
+      None,
     );
     assert!(bad_svg_avatar.is_err());
 
@@ -1644,6 +1653,7 @@ mod tests {
       false,
       false,
       Some("javascript:alert(1)"),
+      None,
       None,
     );
     assert!(bad_js_avatar.is_err());

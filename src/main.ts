@@ -492,6 +492,7 @@ type ModalMode =
       providerPresetDraft: string;
       supportsVisionDraft: boolean;
       avatarUrlDraft: string;
+      systemPromptDraft: string;
       fetchedModels: string[];
       fetchingModels?: boolean;
       cuEnabledDraft: boolean;
@@ -545,6 +546,7 @@ type ModalMode =
       supportsVisionDraft: boolean;
       enableComputerUseDraft: boolean;
       avatarUrlDraft: string;
+      systemPromptDraft: string;
       fetchedModels: string[];
       fetchingModels?: boolean;
       error?: string;
@@ -12490,6 +12492,10 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
         <input id="brain-vision-checkbox" class="setting-checkbox" type="checkbox" ${bModal.supportsVisionDraft ? "checked" : ""} ${saving ? "disabled" : ""} />
         <span>${tHtml("支持视觉识图 (Vision · 控电脑截屏识图必需)")}</span>
       </label>
+      <div class="setting-field">
+        <label class="modal-desc" for="brain-system-prompt-input">${tHtml("角色系统提示词（System Prompt，留空使用内置管家提示词）")}</label>
+        <textarea id="brain-system-prompt-input" class="modal-textarea" rows="5" maxlength="16000" placeholder="${tHtml("可自定义管家身份、团队分工、汇报风格与执行铁律...")}" ${saving ? "disabled" : ""}>${escapeHtml(bModal.systemPromptDraft)}</textarea>
+      </div>
     `;
 
     const remoteAllowed = Boolean(snapshot?.remoteControlSyncAllowed);
@@ -13042,6 +13048,10 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
               saving,
             })}
             ${fieldsHtml}
+            <div class="setting-field">
+              <label class="modal-desc" for="ext-agent-sysprompt-input">${tHtml("角色系统提示词（System Prompt，可选）")}</label>
+              <textarea id="ext-agent-sysprompt-input" class="modal-textarea" rows="4" maxlength="16000" placeholder="${tHtml("可选：定义该成员的职责分工、汇报风格与执行规则...")}" ${saving ? "disabled" : ""}>${escapeHtml(eModal.systemPromptDraft)}</textarea>
+            </div>
             <div class="skill-editor-actions">
               ${eModal.editingId ? `<button id="ext-agent-cancel-edit-btn" class="mini-btn" type="button" ${saving ? "disabled" : ""}>${tHtml("取消编辑")}</button>` : ""}
               <button id="ext-agent-save-btn" class="mini-btn primary-text" type="button" ${saving ? "disabled" : ""}>${saving ? t("保存中...") : eModal.editingId ? t("更新成员") : t("+ 保存成员")}</button>
@@ -16936,6 +16946,7 @@ async function openBrainModal(initialTab: "model" | "computer" | "mcp" | "gatewa
     providerPresetDraft: brain?.providerPreset ?? "",
     supportsVisionDraft: brain ? Boolean(brain.supportsVision) : true,
     avatarUrlDraft: brain?.avatarUrl ?? "",
+    systemPromptDraft: brain?.systemPrompt ?? "",
     fetchedModels: [],
     cuEnabledDraft: Boolean(cu?.enabled),
     cuApprovalModeDraft: cu?.approvalMode ?? "auto_gui_ask_shell",
@@ -17021,6 +17032,7 @@ async function openExternalAgentsModal(editAgent?: ExternalAgentRecord): Promise
     supportsVisionDraft: Boolean(editAgent?.supportsVision),
     enableComputerUseDraft: Boolean(editAgent?.enableComputerUse),
     avatarUrlDraft: editAgent?.avatarUrl ?? "",
+    systemPromptDraft: editAgent?.systemPrompt ?? "",
     fetchedModels: [],
   };
   await setModal(targetModal);
@@ -28292,6 +28304,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       modal.providerPresetDraft = found.providerPreset ?? "";
       modal.supportsVisionDraft = Boolean(found.supportsVision);
       modal.avatarUrlDraft = found.avatarUrl ?? "";
+      modal.systemPromptDraft = found.systemPrompt ?? "";
     } else {
       modal.nameDraft = t("本机内置大脑");
       modal.baseUrlDraft = "";
@@ -28300,6 +28313,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       modal.providerPresetDraft = "";
       modal.supportsVisionDraft = true;
       modal.avatarUrlDraft = "";
+      modal.systemPromptDraft = "";
     }
     modal.fetchedModels = [];
     modal.error = undefined;
@@ -28307,8 +28321,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   });
 
   document
-    .querySelectorAll<HTMLInputElement>(
-      "#brain-name-input, #brain-url-input, #brain-key-input, #brain-model-input"
+    .querySelectorAll<HTMLInputElement | HTMLTextAreaElement>(
+      "#brain-name-input, #brain-url-input, #brain-key-input, #brain-model-input, #brain-system-prompt-input"
     )
     .forEach((input) => {
       input.addEventListener("input", () => {
@@ -28317,6 +28331,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         else if (input.id === "brain-url-input") modal.baseUrlDraft = input.value;
         else if (input.id === "brain-key-input") modal.apiKeyDraft = input.value;
         else if (input.id === "brain-model-input") modal.modelDraft = input.value;
+        else if (input.id === "brain-system-prompt-input") modal.systemPromptDraft = input.value;
         if (modal.error) {
           modal.error = undefined;
           document.querySelector("#modal-error-box")?.remove();
@@ -28413,6 +28428,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           supportsVision: cur.supportsVisionDraft,
           enableComputerUse: isDesktop ? cur.cuEnabledDraft : false,
           avatarUrl: cur.avatarUrlDraft.trim() || null,
+          systemPrompt: cur.systemPromptDraft.trim(),
         });
         if (!saved) return;
       }
@@ -29095,6 +29111,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       modal.supportsVisionDraft = Boolean(ext.supportsVision);
       modal.enableComputerUseDraft = Boolean(ext.enableComputerUse);
       modal.avatarUrlDraft = ext.avatarUrl ?? "";
+      modal.systemPromptDraft = ext.systemPrompt ?? "";
       modal.fetchedModels = [];
       modal.error = undefined;
       render();
@@ -29122,6 +29139,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           currentModal.argsDraft = "";
           currentModal.workdirDraft = "";
           currentModal.avatarUrlDraft = "";
+          currentModal.systemPromptDraft = "";
         }
       } finally {
         currentModal.saving = false;
@@ -29224,8 +29242,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     });
 
   document
-    .querySelectorAll<HTMLInputElement>(
-      "#ext-agent-name-input, #ext-agent-url-input, #ext-agent-key-input, #ext-agent-model-input, #ext-agent-cmd-input, #ext-agent-args-input, #ext-agent-workdir-input"
+    .querySelectorAll<HTMLInputElement | HTMLTextAreaElement>(
+      "#ext-agent-name-input, #ext-agent-url-input, #ext-agent-key-input, #ext-agent-model-input, #ext-agent-cmd-input, #ext-agent-args-input, #ext-agent-workdir-input, #ext-agent-sysprompt-input"
     )
     .forEach((input) => {
       input.addEventListener("input", () => {
@@ -29237,6 +29255,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         else if (input.id === "ext-agent-cmd-input") modal.commandDraft = input.value;
         else if (input.id === "ext-agent-args-input") modal.argsDraft = input.value;
         else if (input.id === "ext-agent-workdir-input") modal.workdirDraft = input.value;
+        else if (input.id === "ext-agent-sysprompt-input") modal.systemPromptDraft = input.value;
         if (modal.error) {
           modal.error = undefined;
           document.querySelector("#modal-error-box")?.remove();
@@ -29268,6 +29287,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         supportsVision: currentModal.supportsVisionDraft,
         enableComputerUse: currentModal.enableComputerUseDraft,
         avatarUrl: currentModal.avatarUrlDraft.trim() || null,
+        systemPrompt: currentModal.systemPromptDraft.trim(),
       });
       if (saved && modal === currentModal) {
         currentModal.editingId = null;
@@ -29282,6 +29302,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         currentModal.supportsVisionDraft = false;
         currentModal.enableComputerUseDraft = false;
         currentModal.avatarUrlDraft = "";
+        currentModal.systemPromptDraft = "";
         currentModal.fetchedModels = [];
       }
     } finally {

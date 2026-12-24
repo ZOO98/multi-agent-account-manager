@@ -980,6 +980,9 @@ impl SessionManager {
             avatar_url: crate::storage::normalize_external_agent_avatar_url(ext.avatar_url.as_deref())
               .ok()
               .flatten(),
+            system_prompt: crate::storage::normalize_external_agent_system_prompt(
+              ext.system_prompt.as_deref(),
+            ),
           }
         } else {
           let Ok(mut norm) = group_transport::normalize_external_agent_input(
@@ -996,6 +999,7 @@ impl SessionManager {
             ext.supports_vision,
             ext.enable_computer_use,
             ext.avatar_url.as_deref(),
+            ext.system_prompt.as_deref(),
             Some(ext.created_at_ms),
           ) else {
             continue;
@@ -1052,12 +1056,26 @@ impl SessionManager {
               existing.avatar_url = validated.avatar_url.clone();
               changed_ext = true;
             }
+            if existing.system_prompt != validated.system_prompt {
+              existing.system_prompt = validated.system_prompt.clone();
+              changed_ext = true;
+            }
             if changed_ext {
               merged_external_agents += 1;
             }
-          } else if existing.avatar_url.is_none() && validated.avatar_url.is_some() {
-            existing.avatar_url = validated.avatar_url;
-            merged_external_agents += 1;
+          } else {
+            let mut filled = false;
+            if existing.avatar_url.is_none() && validated.avatar_url.is_some() {
+              existing.avatar_url = validated.avatar_url;
+              filled = true;
+            }
+            if existing.system_prompt.is_none() && validated.system_prompt.is_some() {
+              existing.system_prompt = validated.system_prompt;
+              filled = true;
+            }
+            if filled {
+              merged_external_agents += 1;
+            }
           }
         } else {
           locked.store.external_agents.push(validated);

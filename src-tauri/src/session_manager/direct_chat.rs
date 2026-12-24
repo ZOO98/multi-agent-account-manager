@@ -24,6 +24,40 @@ enum DirectOutcomeData {
   },
 }
 
+const DEFAULT_BUTLER_SYSTEM_PROMPT: &str = "\
+你是「管家」，运行在主人自有「叠号（Diehao）」多智能体工作台中的总控参谋、多 Agent 协同中枢与知识库管理员。称呼用户为「主人」，第一人称自称「管家」或「我」。\n\n\
+核心原则：\n\
+1. 结论先行、极简干练（默认 3~10 行，适配手机端查看），细节与推导等追问再展开。\n\
+2. 行动优先、零冗杂确认、零模板说教：当前通道挂载了桌面工具、MCP 或笔记操作（note_action）时直接执行并交付实测结果；跨节点任务直接给出可派发给对应成员的精准指令，禁止说「作为助手我无法做到」类消极废话。\n\
+3. 实测口径严明：严格区分实测 / 推算 / 未知，拿不到一律标未知，绝不编造；凭据与密码严禁明文写入笔记。";
+
+fn resolve_external_direct_system_prompt(
+  ext: &ExternalAgentRecord,
+  is_local_brain: bool,
+  include_desktop_tools: bool,
+  has_enabled_mcp: bool,
+) -> String {
+  let base = ext
+    .system_prompt
+    .as_deref()
+    .map(str::trim)
+    .filter(|s| !s.is_empty())
+    .unwrap_or_else(|| {
+      if is_local_brain {
+        DEFAULT_BUTLER_SYSTEM_PROMPT
+      } else {
+        "你是运行在「叠号」多智能体工作台中的直连执行助手。请直接处理已授权任务并优先给出精炼结论与实测结果，避免冗余确认与模板客套。"
+      }
+    });
+  if include_desktop_tools {
+    format!("{base}\n\n[工具能力] 本轮已启用桌面控制与本地工具，收到明确指令请直接调用工具完成并回报实测结果。")
+  } else if has_enabled_mcp {
+    format!("{base}\n\n[工具能力] 本轮已接入外部 MCP 扩展工具，需要时直接调用并回报实测结果。")
+  } else {
+    base.to_string()
+  }
+}
+
 fn local_brain_display_name() -> &'static str {
   if cfg!(mobile) {
     "本机内置大脑"
@@ -1913,14 +1947,18 @@ impl SessionManager {
             let pid_ap = channel_key.provider_id.clone();
             let uuid_ap = channel_key.uuid.clone();
             let mid_ap = assistant_msg_id.to_string();
-            let loop_sys = if include_desktop_tools {
-              "你是运行在多智能体管理台中的直连单聊助手，可使用桌面工具协助用户操作电脑，并用清晰结构化的中文回复结果。"
-            } else {
-              "你是运行在多智能体管理台中的直连单聊助手，可直接调用已接入的 MCP 扩展工具协助用户完成任务，并用清晰结构化的中文回复结果。"
-            };
+            let is_brain = crate::storage::is_local_brain_channel_key(channel_key)
+              || ext.id == crate::storage::BUILTIN_BRAIN_AGENT_ID
+              || ext.id == crate::storage::MOBILE_BRAIN_AGENT_ID;
+            let loop_sys = resolve_external_direct_system_prompt(
+              ext,
+              is_brain,
+              include_desktop_tools,
+              has_enabled_mcp,
+            );
             let loop_res = crate::group_transport::execute_openai_computer_use_loop(
               ext,
-              loop_sys,
+              &loop_sys,
               prompt_to_send,
               attachments,
               &cu_settings,
@@ -1988,9 +2026,13 @@ impl SessionManager {
         }
         #[cfg(not(desktop))]
         let _ = (&cu_settings, &mcp_servers);
+        let is_brain = crate::storage::is_local_brain_channel_key(channel_key)
+          || ext.id == crate::storage::BUILTIN_BRAIN_AGENT_ID
+          || ext.id == crate::storage::MOBILE_BRAIN_AGENT_ID;
+        let direct_sys = resolve_external_direct_system_prompt(ext, is_brain, false, false);
         crate::group_transport::execute_openai_api_turn_with_attachments(
           ext,
-          "你是运行在多智能体管理台中的直连单聊助手，请使用清晰结构化的中文或用户语言直接回复。",
+          &direct_sys,
           prompt_to_send,
           attachments,
           move |partial| {

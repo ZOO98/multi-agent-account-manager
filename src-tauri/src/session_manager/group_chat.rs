@@ -1125,6 +1125,7 @@ impl SessionManager {
     supports_vision: Option<bool>,
     enable_computer_use: Option<bool>,
     avatar_url: Option<String>,
+    system_prompt: Option<String>,
   ) -> Result<ManagerSnapshot, String> {
     let mut locked = self.inner.lock().await;
     let existing_pos = id
@@ -1132,6 +1133,12 @@ impl SessionManager {
       .and_then(normalize_uuid)
       .and_then(|norm_id| locked.store.external_agents.iter().position(|e| e.id == norm_id));
     let created_at = existing_pos.map(|pos| locked.store.external_agents[pos].created_at_ms);
+    let existing_system_prompt = existing_pos
+      .and_then(|pos| locked.store.external_agents[pos].system_prompt.clone());
+    let effective_system_prompt = match system_prompt {
+      Some(s) => Some(s),
+      None => existing_system_prompt,
+    };
 
     let mut record = group_transport::normalize_external_agent_input(
       id.as_deref(),
@@ -1147,6 +1154,7 @@ impl SessionManager {
       supports_vision.unwrap_or(false),
       enable_computer_use.unwrap_or(false),
       avatar_url.as_deref(),
+      effective_system_prompt.as_deref(),
       created_at,
     )?;
 
@@ -4304,7 +4312,7 @@ impl SessionManager {
               continue;
             }
             peer_labels.push(Self::format_safe_speaker_label(raw_alias, Some(mk)));
-            if peer_labels.len() >= 6 {
+            if peer_labels.len() >= MAX_GROUP_MEMBERS {
               break;
             }
           }
@@ -4496,8 +4504,25 @@ impl SessionManager {
     let is_commander_stage =
       group.workflow_mode == GroupWorkflowMode::Commander && stage_clean.is_some();
 
+    let external_custom_prompt: Option<String> = if member_key.provider_id.is_external() {
+      locked
+        .store
+        .external_agents
+        .iter()
+        .find(|e| e.account_key() == *member_key)
+        .and_then(|e| e.system_prompt.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+    } else {
+      None
+    };
+
     let mut sys_sections: Vec<String> = Vec::new();
     if needs_full_sync {
+      if let Some(ref ext_sys) = external_custom_prompt {
+        sys_sections.push(ext_sys.clone());
+      }
       if let Some(role) = my_role {
         if is_commander_stage && is_hark {
           sys_sections.push(format!("请侧重从「{role}」视角处理。"));

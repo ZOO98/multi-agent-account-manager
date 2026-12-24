@@ -3330,6 +3330,7 @@ async fn upsert_external_agent(
   supports_vision: Option<bool>,
   enable_computer_use: Option<bool>,
   avatar_url: Option<String>,
+  system_prompt: Option<String>,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
     return Err("仅账号管理页可以管理 API / CLI 成员".to_string());
@@ -3349,6 +3350,7 @@ async fn upsert_external_agent(
       supports_vision,
       enable_computer_use,
       avatar_url,
+      system_prompt,
     )
     .await?;
   mgr.push_local_host_presence(&app).await;

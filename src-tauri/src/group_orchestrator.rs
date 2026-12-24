@@ -44,7 +44,7 @@ struct DispatchItem {
   task: String,
 }
 
-const MAX_DISPATCHES_PER_ROUND: usize = 6;
+const MAX_DISPATCHES_PER_ROUND: usize = 30;
 
 pub fn slot_label(index: usize) -> String {
   if index < 26 {
@@ -126,7 +126,7 @@ pub fn build_commander_system_instruction(
     .join("\n");
 
   format!(
-    "请担任本次协作的任务统筹（第 {round}/{max_rounds} 轮），根据下方目标为团队成员拆解并分配并行子任务。\n\n用户目标：\n{goal_trim}\n\n可分配的协作者：\n{roster}\n\n执行规则：\n1. 这一步请重点做好拆解与分工，不要代替协作者直接把最终成品全部写完。\n2. 请按下面格式为每位被分配任务的协作者单独写一行指令（请原样保留 @ 后的完整成员标识，不要改用 A/B 等字母代号）：\n{example_lines}\n3. 仅当用户只是纯打招呼（例如「你好」）而没有任何实质任务时，才直接简短回复。"
+    "请担任本次协作的任务统筹（第 {round}/{max_rounds} 轮），根据下方目标为团队成员拆解并分配并行子任务。\n\n用户目标：\n{goal_trim}\n\n可分配的协作者：\n{roster}\n\n执行规则：\n1. 这一步请重点做好拆解与分工，不要代替协作者直接把最终成品全部写完；按成员分工精准点名，无需无关成员陪跑。\n2. 请按下面格式为每位被分配任务的协作者单独写一行可执行指令（原样保留 @ 后的完整成员标识，写清具体产出与实测口径，不要让对方反问确认）：\n{example_lines}\n3. 仅当用户只是纯打招呼（例如「你好」）而没有任何实质任务时，才直接简短回复。"
   )
 }
 
@@ -140,11 +140,11 @@ pub fn build_worker_task_instruction(
   let task_clip: String = subtask.trim().chars().take(3000).collect();
   if is_hark {
     format!(
-      "整体需求：\n{goal_clip}\n\n请你重点完成下面这一部分任务：\n{task_clip}\n\n请直接输出完整、清晰的结果。"
+      "整体需求：\n{goal_clip}\n\n请你重点完成下面这一部分任务：\n{task_clip}\n\n请直接执行并输出精炼、实测验证的结果，不要反问确认。"
     )
   } else {
     format!(
-      "整体目标：\n{goal_clip}\n\n你负责的专项子任务：\n{task_clip}\n\n请专注完成你的子任务并给出清晰、完整的结果。"
+      "整体目标：\n{goal_clip}\n\n你负责的专项子任务：\n{task_clip}\n\n执行要求：该任务为已授权的群聊协作派单，请直接调用可用工具落地并交付精炼、实测验证的结果（区分实测/推算/未知），不要反问确认或输出模板客套。"
     )
   }
 }
@@ -880,5 +880,31 @@ mod tests {
       out,
       "安排如下：\n@brave.heart.jie@gmail.com(Muse): 负责框架\n@小李：负责文档\n请@brave.heart.jie@gmail.com(Muse)注意保留 @API 和 user@A.com 原样。"
     );
+  }
+
+  #[test]
+  fn parse_commander_plan_supports_more_than_six_workers_per_round() {
+    let cmd = mk(ProviderId::muse(), "0");
+    let workers: Vec<CommanderWorker> = (1..=10)
+      .map(|i| {
+        let name = format!("成员{i}");
+        cwd(
+          mk(ProviderId::api(), &i.to_string()),
+          &slot_label(i - 1),
+          &name,
+          "API",
+          &name,
+          None,
+        )
+      })
+      .collect();
+    let reply = (1..=10)
+      .map(|i| format!("@成员{i}: 回复报到"))
+      .collect::<Vec<_>>()
+      .join("\n");
+    let CommanderPlan::Dispatch { tasks, .. } = parse_commander_plan(&reply, &workers, &cmd) else {
+      panic!("expected dispatch for 10 workers");
+    };
+    assert_eq!(tasks.len(), 10);
   }
 }

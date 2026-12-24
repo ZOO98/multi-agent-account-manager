@@ -1252,6 +1252,24 @@ pub struct ExternalAgentRecord {
   pub host_device_name: Option<String>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub avatar_url: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub system_prompt: Option<String>,
+}
+
+pub const MAX_EXTERNAL_AGENT_SYSTEM_PROMPT_CHARS: usize = 16_000;
+
+pub fn normalize_external_agent_system_prompt(raw: Option<&str>) -> Option<String> {
+  let trimmed = raw.map(str::trim).filter(|s| !s.is_empty())?;
+  let clean: String = trimmed
+    .chars()
+    .filter(|&c| c != '\0')
+    .take(MAX_EXTERNAL_AGENT_SYSTEM_PROMPT_CHARS)
+    .collect();
+  if clean.trim().is_empty() {
+    None
+  } else {
+    Some(clean)
+  }
 }
 
 pub const MAX_EXTERNAL_AGENT_AVATAR_DATA_URL_BYTES: usize = 512 * 1024;
@@ -2904,6 +2922,11 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
         .or_else(|| ext_obj.get("avatar_url"))
         .and_then(|v| v.as_str())
         .and_then(|raw| normalize_external_agent_avatar_url(Some(raw)).ok().flatten());
+      let system_prompt = ext_obj
+        .get("systemPrompt")
+        .or_else(|| ext_obj.get("system_prompt"))
+        .and_then(|v| v.as_str())
+        .and_then(|raw| normalize_external_agent_system_prompt(Some(raw)));
       external_agents.push(ExternalAgentRecord {
         id: ext_id,
         kind,
@@ -2921,6 +2944,7 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
         host_device_id,
         host_device_name,
         avatar_url,
+        system_prompt,
       });
     }
   }
