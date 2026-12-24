@@ -284,6 +284,34 @@ fn now_unix_ms() -> u64 {
     .unwrap_or(0)
 }
 
+pub fn prune_idle_bridges(max_idle_ms: u64) -> usize {
+  let Some(map) = BRIDGE_MAP.get() else {
+    return 0;
+  };
+  let Ok(mut guard) = map.lock() else {
+    return 0;
+  };
+  let now = now_unix_ms();
+  let stale_keys: Vec<(String, bool)> = guard
+    .iter()
+    .filter(|(_, entry)| {
+      !entry.alive.load(Ordering::Acquire)
+        || now.saturating_sub(entry.last_used_ms.load(Ordering::Relaxed)) >= max_idle_ms
+    })
+    .map(|(k, _)| k.clone())
+    .collect();
+  let count = stale_keys.len();
+  for key in stale_keys {
+    if let Some(mut entry) = guard.remove(&key) {
+      entry.alive.store(false, Ordering::Release);
+      if let Some(tx) = entry.shutdown.take() {
+        let _ = tx.send(());
+      }
+    }
+  }
+  count
+}
+
 #[cfg(target_os = "ios")]
 fn is_local_listener_reachable(port: u16) -> bool {
   let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));

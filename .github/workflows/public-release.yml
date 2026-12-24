@@ -1,0 +1,229 @@
+name: Public Release (Windows + Android Auto-Update)
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Release tag (leave empty to use v<version> from tauri.conf.json)
+        type: string
+        default: ''
+        required: false
+      publish_release:
+        description: Publish GitHub Release + latest.json for Windows & Android auto-update
+        type: boolean
+        default: true
+        required: false
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    name: Windows (Test + EXE + NSIS)
+    runs-on: windows-2025
+    timeout-minutes: 70
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ./src-tauri -> target
+      - run: npm ci
+      - run: npm run build
+      - name: Run Rust unit tests
+        working-directory: src-tauri
+        run: cargo test --lib
+      - name: Fetch sing-box sidecar binaries
+        run: node scripts/fetch-sing-box.mjs --targets x86_64-pc-windows-msvc
+      - name: Build Windows Release + NSIS Installer
+        env:
+          DIEHAO_UPDATE_REPO: ${{ github.repository }}
+        run: npm run tauri -- build --target x86_64-pc-windows-msvc --bundles nsis --config src-tauri/tauri.desktop.conf.json --ci
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows-x64-release
+          path: |
+            src-tauri/target/x86_64-pc-windows-msvc/release/multi-agent-account-manager.exe
+            src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*-setup.exe
+          if-no-files-found: error
+
+  android:
+    name: Android Standalone (arm64-v8a Release APK)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 70
+    env:
+      NDK_VERSION: 28.2.13676358
+      BUILD_TOOLS: 36.0.0
+      SINGBOX_ANDROID_ABIS: arm64-v8a
+      CARGO_PROFILE_RELEASE_OPT_LEVEL: z
+      CARGO_PROFILE_RELEASE_LTO: thin
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "1"
+      CARGO_PROFILE_RELEASE_PANIC: abort
+      CARGO_PROFILE_RELEASE_STRIP: "true"
+      DIEHAO_UPDATE_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: npm
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.25.x'
+          cache-dependency-path: src-tauri/mobile-sing-box/go.sum
+      - name: Install Android SDK and NDK
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;$BUILD_TOOLS" "ndk;$NDK_VERSION"
+          echo "NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ./src-tauri -> target
+      - run: npm ci
+      - run: npm run tauri -- android init --ci --skip-targets-install
+      - name: Configure standalone applicationId and SDK 36
+        run: |
+          python3 - <<'PY'
+          import pathlib, re
+          p = pathlib.Path("src-tauri/gen/android/app/build.gradle.kts")
+          txt = p.read_text(encoding="utf-8")
+          txt = re.sub(r'\bapplicationId\s*=\s*"[^"]+"', 'applicationId = "com.ldjx.accountmanager.private"', txt, count=1)
+          txt = re.sub(r"\bcompileSdk\s*=\s*\d+", "compileSdk = 36", txt)
+          txt = re.sub(r"\btargetSdk\s*=\s*\d+", "targetSdk = 36", txt)
+          if "isMinifyEnabled = true" not in txt:
+              txt = txt.replace('getByName("release") {', 'getByName("release") {\n            isMinifyEnabled = true\n            isShrinkResources = true', 1)
+          if "useLegacyPackaging" in txt:
+              txt = re.sub(r"useLegacyPackaging\s*=\s*true", "useLegacyPackaging = false", txt)
+          else:
+              txt = txt.replace("    compileOptions {", "    packaging {\n        jniLibs {\n            useLegacyPackaging = false\n        }\n    }\n    compileOptions {", 1)
+          p.write_text(txt, encoding="utf-8")
+          PY
+      - name: Build release APK (zero personal credentials embedded)
+        run: |
+          ok=0
+          for attempt in 1 2 3; do
+            if npm run tauri -- android build --apk --target aarch64 --ci; then
+              ok=1
+              break
+            fi
+            sleep 20
+          done
+          [ "$ok" -eq 1 ]
+      - name: Sign release APK (uses repo keystore secret if configured, else ephemeral release key)
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          umask 077
+          keystore="$RUNNER_TEMP/android-release.p12"
+          aligned="$RUNNER_TEMP/account-manager-aligned.apk"
+          trap 'rm -f "$keystore" "$aligned"' EXIT
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+            printf %s "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$keystore"
+            ks_pass="$ANDROID_KEYSTORE_PASSWORD"
+            key_alias="$ANDROID_KEY_ALIAS"
+            key_pass="$ANDROID_KEY_PASSWORD"
+          else
+            keytool -genkeypair -v -storetype PKCS12 -keystore "$keystore" \
+              -alias diehao-public -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass diehao-public-pass -keypass diehao-public-pass \
+              -dname "CN=Diehao Community, O=ZOO98, C=CN"
+            ks_pass="diehao-public-pass"
+            key_alias="diehao-public"
+            key_pass="diehao-public-pass"
+          fi
+          unsigned=$(find src-tauri/gen/android/app/build/outputs/apk -path '*/release/*-unsigned.apk' | head -n 1)
+          "$ANDROID_HOME/build-tools/$BUILD_TOOLS/zipalign" -P 16 -f 4 "$unsigned" "$aligned"
+          "$ANDROID_HOME/build-tools/$BUILD_TOOLS/apksigner" sign \
+            --ks "$keystore" --ks-type PKCS12 --ks-key-alias "$key_alias" \
+            --ks-pass "pass:$ks_pass" --key-pass "pass:$key_pass" \
+            --v1-signing-enabled true --v2-signing-enabled true --v3-signing-enabled true \
+            --out "$RUNNER_TEMP/diehao-android-arm64-release.apk" "$aligned"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: android-arm64-release
+          path: ${{ runner.temp }}/diehao-android-arm64-release.apk
+          if-no-files-found: error
+
+  publish:
+    if: ${{ inputs.publish_release != false }}
+    needs: [windows, android]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v5
+        with:
+          path: release-artifacts
+      - name: Generate latest.json and publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.release_tag }}
+          REPO: ${{ github.repository }}
+        run: |
+          python3 - <<'PY'
+          import datetime, hashlib, json, os, pathlib, shutil, subprocess
+
+          conf = json.loads(pathlib.Path("src-tauri/tauri.conf.json").read_text(encoding="utf-8"))
+          ver = conf["version"]
+          tag = os.environ.get("INPUT_TAG", "").strip() or f"v{ver}"
+          repo = os.environ["REPO"]
+
+          out_dir = pathlib.Path("release-upload")
+          out_dir.mkdir(exist_ok=True)
+          win_setup = next(pathlib.Path("release-artifacts").rglob("*-setup.exe"))
+          apk_file = next(pathlib.Path("release-artifacts").rglob("*.apk"))
+
+          win_name = f"diehao-{ver}-windows-setup.exe"
+          apk_name = f"diehao-{ver}-android-arm64-release.apk"
+          shutil.copy2(win_setup, out_dir / win_name)
+          shutil.copy2(apk_file, out_dir / apk_name)
+
+          def meta(p: pathlib.Path, name: str):
+              data = p.read_bytes()
+              return {
+                  "url": f"https://github.com/{repo}/releases/download/{tag}/{name}",
+                  "sha256": hashlib.sha256(data).hexdigest(),
+                  "filename": name,
+                  "size": len(data),
+              }
+
+          manifest = {
+              "version": ver,
+              "notes": f"Diehao {tag}: idle RAM optimization, native zero-DSH vault_action secret broker, Muse web history sync, proxy pool first-byte failover, and 30-worker Commander.",
+              "pub_date": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "release_page_url": f"https://github.com/{repo}/releases/tag/{tag}",
+              "platforms": {
+                  "windows": meta(out_dir / win_name, win_name),
+                  "android": meta(out_dir / apk_name, apk_name),
+              },
+          }
+          (out_dir / "latest.json").write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
+
+          # Create or update release via gh CLI (preinstalled on ubuntu-24.04 runner)
+          exists = subprocess.run(["gh", "release", "view", tag, "--repo", repo], capture_output=True).returncode == 0
+          if exists:
+              subprocess.run(["gh", "release", "upload", tag, str(out_dir / win_name), str(out_dir / apk_name), str(out_dir / "latest.json"), "--clobber", "--repo", repo], check=True)
+          else:
+              subprocess.run(["gh", "release", "create", tag, str(out_dir / win_name), str(out_dir / apk_name), str(out_dir / "latest.json"), "--title", f"Diehao {tag}", "--notes", manifest["notes"], "--repo", repo], check=True)
+          PY

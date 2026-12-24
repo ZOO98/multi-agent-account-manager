@@ -4173,10 +4173,17 @@ impl SessionManager {
       } else {
         None
       };
-    let note_section = if locked.store.settings.ai_note_access_enabled {
-      Some(note_agent::build_note_index_prompt(&locked.store.notes))
-    } else {
-      None
+    let note_section = {
+      let mut parts = Vec::new();
+      if locked.store.settings.ai_note_access_enabled {
+        parts.push(note_agent::build_note_index_prompt(&locked.store.notes));
+      }
+      if !member_key.provider_id.is_external() {
+        if let Some(vp) = crate::vault_agent::build_vault_index_prompt(&locked.app_data_dir) {
+          parts.push(vp);
+        }
+      }
+      if parts.is_empty() { None } else { Some(parts.join("\n\n")) }
     };
     let desktop_section = if !member_key.provider_id.is_external() {
       Self::build_context_desktop_prompt(&locked)

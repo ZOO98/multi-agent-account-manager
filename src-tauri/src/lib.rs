@@ -28,6 +28,7 @@ mod site_adapters;
 mod storage;
 mod sync_bundle;
 mod updater;
+mod vault_agent;
 mod welfare;
 
 use platform::ProxyTestResult;
@@ -570,6 +571,19 @@ async fn send_direct_message(
   mgr
     .send_direct_message(&app, &provider_id, &uuid, &content, attachments)
     .await
+}
+
+#[tauri::command]
+async fn sync_muse_direct_history(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  uuid: String,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以同步 Muse 会话历史".to_string());
+  }
+  mgr.sync_muse_direct_history(&app, &uuid).await
 }
 
 #[tauri::command]
@@ -4322,6 +4336,7 @@ pub fn run() {
       prewarm_account,
       batch_set_lightweight_chat,
       send_direct_message,
+      sync_muse_direct_history,
       resolve_direct_approval,
       clear_direct_chat,
       cancel_direct_message,

@@ -682,6 +682,14 @@ impl AccountStorage {
     }
     Err(self.error.clone().unwrap_or_else(|| "本地存储不可用".to_string()))
   }
+
+  pub fn shrink_memory(&self) {
+    if let Some(database) = &self.database {
+      if let Ok(db) = database.lock() {
+        let _ = db.connection.execute_batch("PRAGMA shrink_memory;");
+      }
+    }
+  }
 }
 
 #[cfg(test)]

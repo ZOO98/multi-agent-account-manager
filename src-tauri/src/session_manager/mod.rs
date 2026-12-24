@@ -3578,13 +3578,38 @@ impl SessionManager {
   }
 
   #[cfg(desktop)]
+  fn trim_os_working_set_if_supported() {
+    #[cfg(windows)]
+    {
+      extern "system" {
+        fn GetCurrentProcess() -> isize;
+        fn SetProcessWorkingSetSize(hProcess: isize, dwMinimumWorkingSetSize: usize, dwMaximumWorkingSetSize: usize) -> i32;
+      }
+      // Passing (usize::MAX, usize::MAX) instructs Windows to trim unused committed pages
+      // back to the OS without killing live allocations (same strategy as Edge/Slack/Teams).
+      unsafe {
+        let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+      }
+    }
+  }
+
+  #[cfg(desktop)]
   async fn reclaim_idle_desktop_webviews(&self, app: &AppHandle) {
     let now = now_ms();
+    let main_hidden_or_minimized = app
+      .get_window("main")
+      .map(|w| !w.is_visible().unwrap_or(true) || w.is_minimized().unwrap_or(false))
+      .unwrap_or(false);
+    let mut closed_any_global = false;
     let snap_opt = {
       let mut locked = self.inner.lock().await;
       let needs_auth_members = Self::group_needs_auth_members(&locked);
-      let idle_reclaim_mins = locked.store.settings.idle_reclaim_mins;
-      let max_warm = Self::effective_max_warm_views(&locked.store.settings);
+      let configured_idle_mins = locked.store.settings.idle_reclaim_mins;
+      let idle_reclaim_mins = if main_hidden_or_minimized {
+        if configured_idle_mins == 0 { 3 } else { configured_idle_mins.min(3) }
+      } else {
+        configured_idle_mins
+      };
       let isolate_same_proxy = locked.store.settings.isolate_same_proxy_keep_alive;
       let mut closed_any = false;
 
@@ -3650,11 +3675,9 @@ impl SessionManager {
           .map(|(k, entry)| (k.clone(), entry.last_used_ms))
           .collect();
         candidates.sort_by_key(|(_, last_used)| *last_used);
-        let keep_recent = (max_warm / 2).clamp(2, 6).min(locked.warm_pool.len());
+        // Scale-to-zero idle eviction: reclaim all idle background WebViews instead of
+        // forcibly keeping 2~6 hidden browser processes (~400MB~1.8GB RAM) resident.
         for (victim, _) in candidates {
-          if locked.warm_pool.len() <= keep_recent {
-            break;
-          }
           if let Some(entry) = locked.warm_pool.remove(&victim) {
             Self::close_warm_entry(app, entry);
             closed_any = true;
@@ -3663,11 +3686,21 @@ impl SessionManager {
       }
 
       if closed_any {
+        closed_any_global = true;
+        locked.storage.shrink_memory();
         Some(Self::snapshot_from_locked(&locked))
       } else {
+        if main_hidden_or_minimized {
+          locked.storage.shrink_memory();
+        }
         None
       }
     };
+
+    let pruned_bridges = crate::proxy_bridge::prune_idle_bridges(300_000);
+    if closed_any_global || main_hidden_or_minimized || pruned_bridges > 0 {
+      Self::trim_os_working_set_if_supported();
+    }
 
     if let Some(snap) = snap_opt {
       self.emit_snapshot(app, &snap);
@@ -3686,7 +3719,7 @@ impl SessionManager {
               && entry.paint_ready
               && entry.popup_label.is_none()
               && entry.last_used_ms > 0
-              && now.saturating_sub(entry.last_used_ms) >= 180_000
+              && now.saturating_sub(entry.last_used_ms) >= 60_000
               && locked.active_slot.as_ref().map(|s| &s.account_key) != Some(*k)
               && !locked.desktop_extra_webviews.iter().any(|(ek, ..)| ek == *k)
               && locked.in_flight_group_members.get(*k).copied().unwrap_or(0) == 0

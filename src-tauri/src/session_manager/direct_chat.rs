@@ -1743,6 +1743,18 @@ impl SessionManager {
         ctx_prompt = Some(format!("{note_prefix}\n\n{base_user}"));
       }
       if !key.provider_id.is_external() {
+        if let Some(vault_prefix) = crate::vault_agent::build_vault_index_prompt(&locked.app_data_dir) {
+          let base_user = ctx_prompt.take().unwrap_or_else(|| {
+            if content.is_empty() && !atts.is_empty() {
+              "请查看并处理我上传的附件。".to_string()
+            } else {
+              content.clone()
+            }
+          });
+          ctx_prompt = Some(format!("{vault_prefix}\n\n{base_user}"));
+        }
+      }
+      if !key.provider_id.is_external() {
         if let Some(cu_prefix) = Self::build_context_desktop_prompt(&locked) {
           let chat_key = format!("direct:{}:{}", key.provider_id.as_str(), uuid);
           crate::desktop_tools::reset_chat_desktop_session(&chat_key);
@@ -5149,5 +5161,160 @@ impl SessionManager {
     };
     self.emit_snapshot(app, &snap);
     Ok(snap)
+  }
+
+  /// Lightweight zero-WebView sync of Muse main web session history (`/chat/history`)
+  /// into the local protocol direct chat timeline.
+  pub async fn sync_muse_direct_history(
+    &self,
+    app: &AppHandle,
+    account_uuid: &str,
+  ) -> Result<ManagerSnapshot, String> {
+    let norm_uuid = normalize_uuid(account_uuid).ok_or_else(|| "无效的 Muse 账号 ID".to_string())?;
+    let key = AccountKey {
+      provider_id: ProviderId::muse(),
+      uuid: norm_uuid.clone(),
+    };
+    let (proxy_url, alias) = {
+      let locked = self.inner.lock().await;
+      let acc = locked
+        .store
+        .accounts
+        .iter()
+        .find(|a| a.provider_id == key.provider_id && a.uuid == norm_uuid)
+        .ok_or_else(|| "未找到该 Muse 账号".to_string())?;
+      if acc.auth_state == AuthState::LoggedOut {
+        return Ok(Self::snapshot_from_locked(&locked));
+      }
+      let p = Self::resolve_account_direct_proxy_url(&locked, acc);
+      (p, acc.alias.clone())
+    };
+    let cookie_header = self
+      .read_protocol_cookie_header_for_key(app, &key)
+      .await
+      .unwrap_or_default();
+    if cookie_header.trim().is_empty() {
+      return Ok(self.get_snapshot().await);
+    }
+    let remote_msgs = match crate::protocol_muse::fetch_main_session_history(
+      proxy_url.as_ref(),
+      &cookie_header,
+      40,
+    )
+    .await
+    {
+      crate::protocol_client::ProtocolOutcome::Ok(list) => list,
+      _ => return Ok(self.get_snapshot().await),
+    };
+    if remote_msgs.is_empty() {
+      return Ok(self.get_snapshot().await);
+    }
+
+    let snap_opt = {
+      let mut locked = self.inner.lock().await;
+      let pos = locked
+        .store
+        .cue_direct_chats
+        .iter()
+        .position(|c| {
+          c.provider_id.as_ref().unwrap_or(&ProviderId::cue()) == &key.provider_id
+            && c.account_uuid == norm_uuid
+        })
+        .unwrap_or_else(|| {
+          locked.store.cue_direct_chats.push(CueDirectChatRecord {
+            provider_id: Some(ProviderId::muse()),
+            account_uuid: norm_uuid.clone(),
+            thread_url: None,
+            last_remote_event_id: None,
+            active_topic_id: None,
+            active_topic_title: None,
+            archived_topics: Vec::new(),
+            messages: Vec::new(),
+          });
+          locked.store.cue_direct_chats.len() - 1
+        });
+      let chat = &mut locked.store.cue_direct_chats[pos];
+      let mut added_msgs: Vec<GroupChatMessage> = Vec::new();
+      for rm in remote_msgs {
+        let trimmed = rm.content.trim();
+        if trimmed.is_empty() {
+          continue;
+        }
+        // Skip internal Diehao system/vault/note prompt wrappers if echoed back
+        let clean_prefix: String = trimmed.chars().take(80).collect();
+        let dup = chat.messages.iter().any(|existing| {
+          existing.remote_id.as_deref() == Some(rm.remote_id.as_str())
+            || (existing.role == rm.role && {
+              let ex_trim = existing.content.trim();
+              ex_trim == trimmed
+                || (clean_prefix.len() >= 18
+                  && (ex_trim.ends_with(trimmed) || trimmed.ends_with(ex_trim)))
+            })
+        });
+        if dup {
+          continue;
+        }
+        let msg = GroupChatMessage {
+          id: Uuid::new_v4().hyphenated().to_string(),
+          role: rm.role.clone(),
+          sender: if rm.role == "assistant" { Some(key.clone()) } else { None },
+          sender_name: if rm.role == "assistant" {
+            alias.clone()
+          } else {
+            "我（网页端）".to_string()
+          },
+          content: trimmed.to_string(),
+          created_at_ms: rm.created_at_ms,
+          status: GroupReplyStatus::Done,
+          targets: Vec::new(),
+          error: None,
+          stage_label: if rm.role == "assistant" {
+            Some("网页同步".to_string())
+          } else {
+            None
+          },
+          hop_depth: 0,
+          auto_routed_channel: None,
+          media: Vec::new(),
+          pending_approval: None,
+          remote_id: Some(rm.remote_id),
+          note_actions: Vec::new(),
+          reply_to_id: None,
+          task: None,
+        };
+        chat.messages.push(msg.clone());
+        added_msgs.push(msg);
+      }
+      if added_msgs.is_empty() {
+        None
+      } else {
+        chat.messages.sort_by_key(|m| m.created_at_ms);
+        let _ = locked.persist();
+        self.mark_store_dirty();
+        let webdav_cfg = locked.store.settings.webdav.clone();
+        for msg in added_msgs {
+          let sync_msg = Self::sanitize_sync_message_for_event(&msg);
+          Self::spawn_self_hosted_event_push(
+            app,
+            &webdav_cfg,
+            &self.self_hosted_rt,
+            "direct_message_upsert",
+            format!("{}:{}:{}", key.provider_id.as_str(), norm_uuid, sync_msg.id),
+            crate::self_hosted_sync::SyncEventPayload::DirectMessageUpsert {
+              provider_id: key.provider_id.clone(),
+              account_uuid: norm_uuid.clone(),
+              thread_url: None,
+              message: sync_msg,
+            },
+          );
+        }
+        Some(Self::snapshot_from_locked(&locked))
+      }
+    };
+    if let Some(snap) = snap_opt {
+      self.emit_snapshot(app, &snap);
+      return Ok(snap);
+    }
+    Ok(self.get_snapshot().await)
   }
 }

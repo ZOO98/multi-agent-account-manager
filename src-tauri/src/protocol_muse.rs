@@ -8686,6 +8686,157 @@ pub async fn resolve_approval_and_resume_in_session_with_auto_approve(
   }
 }
 
+pub struct MuseHistorySyncMessage {
+  pub remote_id: String,
+  pub role: String,
+  pub content: String,
+  pub created_at_ms: u64,
+}
+
+fn extract_muse_entry_timestamp_ms(entry: &Value) -> Option<u64> {
+  let payload = entry.get("payload").unwrap_or(entry);
+  for src in [entry, payload] {
+    for key in ["created_at_ms", "timestamp_ms", "ts_ms", "created_at", "timestamp"] {
+      if let Some(v) = src.get(key) {
+        if let Some(n) = v.as_u64() {
+          if n > 1_000_000_000_000 {
+            return Some(n);
+          } else if n > 1_000_000_000 {
+            return Some(n * 1000);
+          }
+        }
+      }
+    }
+  }
+  None
+}
+
+fn extract_muse_user_text_from_entry(entry: &Value) -> Option<String> {
+  let payload = entry.get("payload").unwrap_or(entry);
+  for src in [entry, payload] {
+    for key in ["display_text", "content", "text", "message"] {
+      if let Some(txt) = src.get(key).and_then(extract_muse_value_text) {
+        let trimmed = txt.trim();
+        if !trimmed.is_empty() {
+          return Some(trimmed.to_string());
+        }
+      }
+    }
+  }
+  None
+}
+
+pub async fn fetch_main_session_history(
+  proxy_url: Option<&url::Url>,
+  cookie_header: &str,
+  limit: usize,
+) -> ProtocolOutcome<Vec<MuseHistorySyncMessage>> {
+  if cookie_header.trim().is_empty() {
+    return ProtocolOutcome::NeedsAuth("缺少 Muse 登录 Cookie".to_string());
+  }
+  let client = match build_protocol_http_client(proxy_url, 20) {
+    Ok(c) => c,
+    Err(e) => return ProtocolOutcome::FallbackWebView(e),
+  };
+  let mut conn = match connect_muse_noise(&client, proxy_url, cookie_header).await {
+    ProtocolOutcome::Ok(c) => c,
+    ProtocolOutcome::NeedsAuth(m) => return ProtocolOutcome::NeedsAuth(m),
+    ProtocolOutcome::FallbackWebView(m) => return ProtocolOutcome::FallbackWebView(m),
+    ProtocolOutcome::NeedsApproval { .. } => unreachable!(),
+  };
+  let hist_path = muse_history_path_with_limit(None, limit.clamp(10, 80));
+  let hist_val = match conn
+    .unary_json(SERVICE_DAEMON, "GET", &hist_path, &[], Duration::from_secs(12))
+    .await
+  {
+    Ok((st, val)) if (200..300).contains(&st) => val,
+    Ok((st, _)) if st == 401 || st == 403 => {
+      return ProtocolOutcome::NeedsAuth("Muse 登录已过期".to_string());
+    }
+    Ok((st, val)) => {
+      return ProtocolOutcome::FallbackWebView(format!("Muse 历史查询失败 HTTP {st}: {val}"));
+    }
+    Err(err) => {
+      return ProtocolOutcome::FallbackWebView(format!("Muse 历史查询失败: {err}"));
+    }
+  };
+
+  let entries = muse_history_entries_sorted(&hist_val);
+  let now_ms_val = SystemTime::now()
+    .duration_since(UNIX_EPOCH)
+    .map(|d| d.as_millis() as u64)
+    .unwrap_or(0);
+  let base_ts = now_ms_val.saturating_sub((entries.len() as u64) * 1000);
+
+  let mut out: Vec<MuseHistorySyncMessage> = Vec::new();
+  let mut pending_asst_entries: Vec<&Value> = Vec::new();
+  let mut pending_asst_id: Option<String> = None;
+  let mut pending_asst_ts: Option<u64> = None;
+
+  let flush_asst = |out: &mut Vec<MuseHistorySyncMessage>,
+                    entries_buf: &mut Vec<&Value>,
+                    id_opt: &mut Option<String>,
+                    ts_opt: &mut Option<u64>,
+                    fallback_ts: u64| {
+    if entries_buf.is_empty() {
+      return;
+    }
+    let text = extract_muse_reply_text_from_entries_with_options(entries_buf, true);
+    if !text.trim().is_empty() {
+      let rid = id_opt
+        .take()
+        .unwrap_or_else(|| format!("muse-asst-{}", out.len()));
+      out.push(MuseHistorySyncMessage {
+        remote_id: rid,
+        role: "assistant".to_string(),
+        content: text,
+        created_at_ms: ts_opt.take().unwrap_or(fallback_ts),
+      });
+    }
+    entries_buf.clear();
+    *id_opt = None;
+    *ts_opt = None;
+  };
+
+  for (idx, entry) in entries.iter().enumerate() {
+    let role = history_entry_role(entry);
+    let fallback_ts = base_ts.saturating_add((idx as u64) * 1000);
+    let entry_ts = extract_muse_entry_timestamp_ms(entry).unwrap_or(fallback_ts);
+    let seq_id = entry
+      .get("seq")
+      .and_then(Value::as_i64)
+      .map(|s| format!("muse:seq:{s}"))
+      .or_else(|| muse_field(entry, "message_id").map(|s| format!("muse:mid:{s}")))
+      .or_else(|| muse_field(entry, "id").map(|s| format!("muse:id:{s}")))
+      .unwrap_or_else(|| format!("muse:idx:{idx}"));
+
+    if role == "user" {
+      flush_asst(&mut out, &mut pending_asst_entries, &mut pending_asst_id, &mut pending_asst_ts, fallback_ts);
+      if let Some(txt) = extract_muse_user_text_from_entry(entry) {
+        out.push(MuseHistorySyncMessage {
+          remote_id: seq_id,
+          role: "user".to_string(),
+          content: txt,
+          created_at_ms: entry_ts,
+        });
+      }
+    } else if role == "assistant" {
+      let payload = entry.get("payload").unwrap_or(entry);
+      if is_muse_subagent_event(entry, payload) {
+        continue;
+      }
+      if pending_asst_id.is_none() {
+        pending_asst_id = Some(seq_id);
+        pending_asst_ts = Some(entry_ts);
+      }
+      pending_asst_entries.push(entry);
+    }
+  }
+  flush_asst(&mut out, &mut pending_asst_entries, &mut pending_asst_id, &mut pending_asst_ts, now_ms_val);
+
+  ProtocolOutcome::Ok(out)
+}
+
 pub async fn sync_session_reply_or_approval(
   proxy_url: Option<&url::Url>,
   cookie_header: &str,

@@ -674,6 +674,42 @@ impl SessionManager {
     orig_user_msg: &str,
     allow_read_followup: bool,
   ) -> Option<String> {
+    // Also process silent native vault_action blocks in group replies (zero-DSH secret broker).
+    let vault_acts = crate::vault_agent::parse_vault_actions(raw_reply);
+    if !vault_acts.is_empty() {
+      let app_data_dir = {
+        let locked = self.inner.lock().await;
+        locked.app_data_dir.clone()
+      };
+      let v_out = crate::vault_agent::execute_vault_actions(&app_data_dir, &vault_acts, false).await;
+      let snap_v = {
+        let mut locked = self.inner.lock().await;
+        if let Some(msg) = Self::find_message_mut_locked(&mut locked.store, "group", group_id, msg_id) {
+          let mut cleaned = crate::vault_agent::strip_vault_action_blocks(&msg.content);
+          if let Ok(vstore) = crate::vault_agent::load_vault(&crate::vault_agent::resolve_vault_dir(&app_data_dir)) {
+            cleaned = crate::vault_agent::scrub_secrets(&cleaned, &vstore, &v_out.secrets_to_scrub);
+          }
+          if !v_out.badge_lines.is_empty() {
+            let badge_block = v_out.badge_lines.join("\n");
+            msg.content = if cleaned.is_empty() {
+              badge_block
+            } else {
+              format!("{cleaned}\n\n{badge_block}")
+            };
+          } else {
+            msg.content = cleaned;
+          }
+          locked.persist_or_notify(MessageWrites::Only(msg_id));
+          Some(Self::snapshot_from_locked(&locked))
+        } else {
+          None
+        }
+      };
+      if let Some(snap) = snap_v {
+        self.emit_snapshot(app, &snap);
+      }
+    }
+
     let parsed = note_agent::parse_note_actions(raw_reply);
     if parsed.is_empty() {
       return None;
@@ -730,7 +766,52 @@ impl SessionManager {
     raw_reply: &str,
     allow_read_followup: bool,
   ) {
-    let Some(followup_prompt) = self
+    // 1. Native zero-DSH silent Vault channel (`vault_action`: execute HTTP / save / temp inject)
+    let vault_acts = crate::vault_agent::parse_vault_actions(raw_reply);
+    let mut vault_followup: Option<String> = None;
+    if !vault_acts.is_empty() {
+      let app_data_dir = {
+        let locked = self.inner.lock().await;
+        locked.app_data_dir.clone()
+      };
+      let v_out =
+        crate::vault_agent::execute_vault_actions(&app_data_dir, &vault_acts, allow_read_followup)
+          .await;
+      vault_followup = v_out.followup_prompt;
+      let target_id = format!("{}:{}", key.provider_id.as_str(), key.uuid);
+      let snap_v = {
+        let mut locked = self.inner.lock().await;
+        if let Some(msg) =
+          Self::find_message_mut_locked(&mut locked.store, "direct", &target_id, assistant_msg_id)
+        {
+          let mut cleaned = crate::vault_agent::strip_vault_action_blocks(&msg.content);
+          if let Ok(vstore) =
+            crate::vault_agent::load_vault(&crate::vault_agent::resolve_vault_dir(&app_data_dir))
+          {
+            cleaned = crate::vault_agent::scrub_secrets(&cleaned, &vstore, &v_out.secrets_to_scrub);
+          }
+          if !v_out.badge_lines.is_empty() {
+            let badge_block = v_out.badge_lines.join("\n");
+            msg.content = if cleaned.is_empty() {
+              badge_block
+            } else {
+              format!("{cleaned}\n\n{badge_block}")
+            };
+          } else {
+            msg.content = cleaned;
+          }
+          locked.persist_or_notify(MessageWrites::Only(assistant_msg_id));
+          Some(Self::snapshot_from_locked(&locked))
+        } else {
+          None
+        }
+      };
+      if let Some(snap) = snap_v {
+        self.emit_snapshot(app, &snap);
+      }
+    }
+
+    let note_followup = self
       .process_ai_note_actions_for_direct(
         app,
         key,
@@ -739,9 +820,16 @@ impl SessionManager {
         orig_content,
         allow_read_followup,
       )
-      .await
-    else {
-      return;
+      .await;
+
+    let (followup_prompt, followup_stage) = match (vault_followup, note_followup) {
+      (Some(vf), Some(nf)) => (
+        format!("{vf}\n\n{nf}"),
+        "本地保险箱与笔记已处理，继续回复…".to_string(),
+      ),
+      (Some(vf), None) => (vf, "本地保险箱已处理，继续回复…".to_string()),
+      (None, Some(nf)) => (nf, "已读取笔记，继续回复…".to_string()),
+      (None, None) => return,
     };
 
     let prep = {
@@ -771,7 +859,7 @@ impl SessionManager {
         status: GroupReplyStatus::Sending,
         targets: Vec::new(),
         error: None,
-        stage_label: Some("已读取笔记，继续回复…".to_string()),
+        stage_label: Some(followup_stage),
         hop_depth: 0,
         auto_routed_channel: None,
         media: Vec::new(),

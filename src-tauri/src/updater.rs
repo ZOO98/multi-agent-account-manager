@@ -6,12 +6,28 @@ use tauri::AppHandle;
 use tauri::Emitter;
 use url::Url;
 
-const LATEST_MANIFEST_URL: &str =
-  "https://github.com/ldjx7/multi-agent-account-manager/releases/latest/download/latest.json";
-const GITHUB_LATEST_API_URL: &str =
-  "https://api.github.com/repos/ldjx7/multi-agent-account-manager/releases/latest";
-const RELEASES_PAGE_URL: &str =
-  "https://github.com/ldjx7/multi-agent-account-manager/releases";
+const DEFAULT_UPDATE_REPO: &str = match option_env!("DIEHAO_UPDATE_REPO") {
+  Some(v) => v,
+  None => "ZOO98/multi-agent-account-manager",
+};
+
+fn latest_manifest_url() -> String {
+  let repo = DEFAULT_UPDATE_REPO.trim().trim_matches('/');
+  let repo = if repo.is_empty() { "ZOO98/multi-agent-account-manager" } else { repo };
+  format!("https://github.com/{repo}/releases/latest/download/latest.json")
+}
+
+fn github_latest_api_url() -> String {
+  let repo = DEFAULT_UPDATE_REPO.trim().trim_matches('/');
+  let repo = if repo.is_empty() { "ZOO98/multi-agent-account-manager" } else { repo };
+  format!("https://api.github.com/repos/{repo}/releases/latest")
+}
+
+fn releases_page_url() -> String {
+  let repo = DEFAULT_UPDATE_REPO.trim().trim_matches('/');
+  let repo = if repo.is_empty() { "ZOO98/multi-agent-account-manager" } else { repo };
+  format!("https://github.com/{repo}/releases")
+}
 const RAW_SERVER_URL: &str = match option_env!("DIEHAO_SERVER_URL") {
   Some(v) => v,
   None => "",
@@ -391,7 +407,7 @@ fn manifest_to_update_result(
     size: asset.and_then(|a| a.size),
     release_page_url: manifest
       .release_page_url
-      .unwrap_or_else(|| RELEASES_PAGE_URL.to_string()),
+      .unwrap_or_else(releases_page_url),
   })
 }
 
@@ -416,8 +432,9 @@ pub async fn check_for_updates(app: &AppHandle) -> Result<UpdateCheckResult, Str
     }
   }
 
+  let latest_manifest = latest_manifest_url();
   if let Ok((200..=299, body)) =
-    fetch_text_with_status(app, LATEST_MANIFEST_URL, &user_agent, Some("application/json")).await
+    fetch_text_with_status(app, &latest_manifest, &user_agent, Some("application/json")).await
   {
     if let Ok(manifest) = serde_json::from_str::<LatestManifest>(&body) {
       if let Some(res) = manifest_to_update_result(app, &current_version, platform_key, manifest) {
@@ -426,9 +443,10 @@ pub async fn check_for_updates(app: &AppHandle) -> Result<UpdateCheckResult, Str
     }
   }
 
+  let latest_api = github_latest_api_url();
   let (status, body) = fetch_text_with_status(
     app,
-    GITHUB_LATEST_API_URL,
+    &latest_api,
     &user_agent,
     Some("application/vnd.github+json"),
   )
@@ -445,7 +463,7 @@ pub async fn check_for_updates(app: &AppHandle) -> Result<UpdateCheckResult, Str
       sha256: None,
       filename: None,
       size: None,
-      release_page_url: RELEASES_PAGE_URL.to_string(),
+      release_page_url: releases_page_url(),
     });
   }
 
@@ -475,7 +493,7 @@ pub async fn check_for_updates(app: &AppHandle) -> Result<UpdateCheckResult, Str
     size: asset.map(|a| a.size),
     release_page_url: release
       .html_url
-      .unwrap_or_else(|| RELEASES_PAGE_URL.to_string()),
+      .unwrap_or_else(releases_page_url),
   })
 }
 

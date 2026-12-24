@@ -1816,6 +1816,47 @@ async function loadXiaodouQrCode(uuid: string): Promise<void> {
   }
 }
 
+const museHistorySyncLastAt = new Map<string, number>();
+const museHistorySyncInFlight = new Set<string>();
+
+function ensureMuseDirectHistorySynced(
+  target:
+    | {
+        providerId: ProviderId;
+        uuid: string;
+        account?: AccountRecord;
+      }
+    | null
+): void {
+  if (
+    !target ||
+    target.providerId !== "muse" ||
+    !target.account ||
+    target.account.authState === "logged_out"
+  ) {
+    return;
+  }
+  const uuid = target.uuid;
+  const now = Date.now();
+  const last = museHistorySyncLastAt.get(uuid) ?? 0;
+  if (museHistorySyncInFlight.has(uuid) || now - last < 20_000) {
+    return;
+  }
+  museHistorySyncLastAt.set(uuid, now);
+  museHistorySyncInFlight.add(uuid);
+  void invoke<ManagerSnapshot>("sync_muse_direct_history", { uuid })
+    .then((nextSnap) => {
+      if (nextSnap) {
+        snapshot = nextSnap;
+        rerenderPreservingScroll();
+      }
+    })
+    .catch(() => {})
+    .finally(() => {
+      museHistorySyncInFlight.delete(uuid);
+    });
+}
+
 function ensureXiaodouQrLifecycle(
   target:
     | {
@@ -26181,6 +26222,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   }
 
   ensureXiaodouQrLifecycle(activeDirectTarget);
+  ensureMuseDirectHistorySynced(activeDirectTarget);
 
   const activeHarkUuid =
     provider.id === "hark" && state.activeAccount?.providerId === "hark"
