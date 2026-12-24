@@ -1,4 +1,4 @@
-> **ZOO98 增强公开版**：含空闲内存深度回收、零 DSH 隐式密钥通道（`vault_action`）、Muse 协议同步网页主会话、代理池首字节假死秒切、30 并发指挥官与 21 个控制面 MCP，支持 Windows & Android 直接从此仓库 Releases 自动更新。配套 DSH / Vault / Antigravity 插件见 [ZOO98/diehao-dsh-plugin](https://github.com/ZOO98/diehao-dsh-plugin)。上游原始代码沿用 [Apache-2.0](./LICENSE)，ZOO98 新增代码与插件采用 [MIT + Anti-Claude 补充条款](./LICENSE-ZOO98-MIT-ANTI-CLAUDE)。
+> **ZOO98 增强公开版**：含空闲内存深度回收、零 DSH 隐式密钥通道（`vault_action`）、Muse 协议同步网页主会话、代理池首字节假死秒切、30 并发指挥官与 21 个控制面 MCP，支持 Windows & Android 直接从此仓库 Releases 自动更新。配套 DSH / Vault / Antigravity 插件见 [ZOO98/diehao-dsh-plugin](https://github.com/ZOO98/diehao-dsh-plugin)。上游原始代码沿用 [Apache-2.0](./LICENSE)，ZOO98 新增代码与插件采用正版 [MITNC-1.1（MIT + No Capture / 原 MIT + No Claude）](./LICENSE-MITNC)。
 
 # 叠号（Multi-Agent Account Manager）
 
