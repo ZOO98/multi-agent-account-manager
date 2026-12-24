@@ -1,9 +1,11 @@
 use crate::browser_bridge::{constant_time_eq, generate_bridge_token};
 use crate::desktop_tools::{classify_tool_risk, desktop_tool_schemas, DesktopToolRisk};
+use crate::providers::ProviderId;
 use crate::session_manager::SessionManager;
 use crate::storage::{
-  default_local_mcp_port, AccountRecord, AuthState, ComputerUseApprovalMode, GroupReplyStatus,
-  LocalMcpServerConfig, LocalMcpStatus, McpDiscoveredToolInfo, McpServerConfig, McpTransportKind,
+  default_local_mcp_port, AccountKey, AccountRecord, AuthState, ComputerUseApprovalMode,
+  GroupChatRecord, GroupReplyStatus, GroupWorkflowMode, LocalMcpServerConfig, LocalMcpStatus,
+  McpDiscoveredToolInfo, McpServerConfig, McpTransportKind,
 };
 use base64::Engine as _;
 use serde_json::{json, Value};
@@ -1024,6 +1026,108 @@ pub fn diehao_tools_to_mcp_list() -> Vec<Value> {
         "required": ["title", "content"]
       }
     }),
+    json!({
+      "name": "diehao_list_proxies",
+      "description": "查看叠号中所有代理池与节点清单（已脱敏，不含代理密码/订阅链接）、各账号当前的代理绑定状态以及全局中继代理状态。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "provider_id": { "type": "string", "description": "可选，仅筛选指定平台账号的代理绑定（如 muse、hark、cue、dot）。" }
+        }
+      }
+    }),
+    json!({
+      "name": "diehao_test_proxy_pool",
+      "description": "对指定代理池的全部启用节点执行目标平台实测连通性与延迟（RTT）检测，按可用优先、延迟从低到高排序返回。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "pool_id": { "type": "string", "description": "可选，代理池 ID。" },
+          "pool_name": { "type": "string", "description": "可选，代理池名称（精确或包含匹配）。" },
+          "provider_id": { "type": "string", "description": "目标检测平台（默认 muse；可选 hark、cue、dot、xiaodou、gemini）。" }
+        }
+      }
+    }),
+    json!({
+      "name": "diehao_check_accounts_proxy_health",
+      "description": "实测指定平台下全部已登录账号当前绑定代理的健康状态与延迟，快速定位超时/断连账号。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "provider_id": { "type": "string", "description": "目标平台（默认 muse；可选 hark、cue、dot、xiaodou、gemini）。" }
+        }
+      }
+    }),
+    json!({
+      "name": "diehao_set_account_proxy",
+      "description": "为指定叠号账号切换代理池/节点、清除代理改直连，或触发动态住宅代理（Resin）会话换 IP。修改后立即生效并返回验证后的绑定状态。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "account_uuid": { "type": "string", "description": "可选，账号 UUID。" },
+          "alias": { "type": "string", "description": "可选，账号别名（如 源老六）。" },
+          "provider_id": { "type": "string", "description": "可选，平台过滤（如 muse）。" },
+          "proxy_pool_id": { "type": "string", "description": "可选，目标代理池 ID。" },
+          "proxy_pool_name": { "type": "string", "description": "可选，目标代理池名称。" },
+          "proxy_pool_node_id": { "type": "string", "description": "可选，目标代理池内节点 ID（留空则由代理池自动选路）。" },
+          "proxy_pool_node_name": { "type": "string", "description": "可选，目标代理池内节点名称（精确或包含匹配）。" },
+          "clear_proxy": { "type": "boolean", "description": "可选，为 true 时清除账号代理绑定改为直连。" },
+          "rotate_session": { "type": "boolean", "description": "可选，为 true 时仅轮换该账号的动态代理会话（换 IP）。" }
+        }
+      }
+    }),
+    json!({
+      "name": "diehao_get_group_messages",
+      "description": "读取指定群聊最近 N 条消息（含发送者、状态 status、阶段标签 stage_label 与报错 error），用于排查卡住成员或核对群聊上下文。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "group_id": { "type": "string", "description": "可选，群聊 ID。" },
+          "group_name": { "type": "string", "description": "可选，群聊名称。" },
+          "limit": { "type": "number", "description": "可选，返回最近消息条数（默认 15，最大 50）。" }
+        }
+      }
+    }),
+    json!({
+      "name": "diehao_stop_group",
+      "description": "紧急停止指定群聊当前正在运行或卡死的协作回合，立即释放排队与卡住状态。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "group_id": { "type": "string", "description": "可选，群聊 ID。" },
+          "group_name": { "type": "string", "description": "可选，群聊名称。" }
+        }
+      }
+    }),
+    json!({
+      "name": "diehao_reset_group_thread",
+      "description": "重置群聊中指定成员的远端会话绑定（当某个成员上下文损坏或持续异常时使用）。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "group_id": { "type": "string", "description": "可选，群聊 ID。" },
+          "group_name": { "type": "string", "description": "可选，群聊名称。" },
+          "member_alias": { "type": "string", "description": "可选，成员别名（如 源老六）。" },
+          "provider_id": { "type": "string", "description": "可选，成员平台 ID（如 muse / api）。" },
+          "account_uuid": { "type": "string", "description": "可选，成员 UUID。" }
+        }
+      }
+    }),
+    json!({
+      "name": "diehao_update_group_workflow",
+      "description": "修改群聊协作模式（parallel 并行 / commander 指挥官 / review 评审 / a2a_relay 接力）、指定指挥官或调整最大接力轮数。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "group_id": { "type": "string", "description": "可选，群聊 ID。" },
+          "group_name": { "type": "string", "description": "可选，群聊名称。" },
+          "workflow_mode": { "type": "string", "description": "协作模式：parallel / commander / review / a2a_relay。" },
+          "commander_alias": { "type": "string", "description": "可选，指挥官成员别名（如 源氏 / 管家）。" },
+          "max_relay_hops": { "type": "number", "description": "可选，最大接力/指挥轮数（1~15）。" }
+        },
+        "required": ["workflow_mode"]
+      }
+    }),
   ];
   list.extend(diehao_studio_tools_to_mcp_list());
   list
@@ -1515,6 +1619,11 @@ async fn execute_diehao_mcp_tool(
           json!({
             "group_id": g.id,
             "name": g.name,
+            "workflow_mode": g.workflow_mode,
+            "commander": g.commander.as_ref().map(|ck| json!({
+              "provider_id": ck.provider_id.as_str(),
+              "account_uuid": ck.uuid,
+            })),
             "member_count": members.len(),
             "members": members,
           })
@@ -1692,8 +1801,500 @@ async fn execute_diehao_mcp_tool(
     | "diehao_studio_get_status" => {
       crate::extensions::execute_studio_mcp_tool(app, mgr, tool_name, args).await
     }
+    "diehao_list_proxies" => {
+      let snap = mgr.get_snapshot().await;
+      let provider_filter = args
+        .get("provider_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+      let pools: Vec<Value> = snap
+        .proxy_pools
+        .iter()
+        .map(|p| {
+          let nodes: Vec<Value> = p
+            .subscription_nodes
+            .iter()
+            .map(|n| {
+              json!({
+                "node_id": n.id,
+                "name": n.name,
+                "protocol": n.protocol,
+                "enabled": n.enabled,
+              })
+            })
+            .collect();
+          json!({
+            "pool_id": p.id,
+            "name": p.name,
+            "dynamic_rotating": p.dynamic_rotating,
+            "bypass_tun": p.bypass_tun,
+            "manual_proxy_count": p.proxies.len(),
+            "node_count": nodes.len(),
+            "nodes": nodes,
+          })
+        })
+        .collect();
+      let account_bindings: Vec<Value> = snap
+        .accounts
+        .iter()
+        .filter(|a| {
+          provider_filter
+            .map(|pf| a.provider_id.as_str().eq_ignore_ascii_case(pf))
+            .unwrap_or(true)
+        })
+        .map(|a| {
+          let pool_name = a.proxy_pool_id.as_deref().and_then(|pid| {
+            snap.proxy_pools.iter().find(|p| p.id == pid).map(|p| p.name.as_str())
+          });
+          let node_name = match (a.proxy_pool_id.as_deref(), a.proxy_pool_node_id.as_deref()) {
+            (Some(pid), Some(nid)) => snap
+              .proxy_pools
+              .iter()
+              .find(|p| p.id == pid)
+              .and_then(|p| p.subscription_nodes.iter().find(|n| n.id == nid))
+              .map(|n| n.name.as_str()),
+            _ => None,
+          };
+          json!({
+            "provider_id": a.provider_id.as_str(),
+            "account_uuid": a.uuid,
+            "alias": a.alias,
+            "proxy_pool_id": a.proxy_pool_id,
+            "proxy_pool_name": pool_name,
+            "proxy_pool_node_id": a.proxy_pool_node_id,
+            "proxy_pool_node_name": node_name,
+            "has_manual_proxy": a.proxy_url.as_deref().is_some_and(|s| !s.trim().is_empty()),
+            "proxy_via_relay": a.proxy_via_relay,
+          })
+        })
+        .collect();
+      let relay = &snap.settings.relay_proxy;
+      Ok(json!({
+        "pool_count": pools.len(),
+        "pools": pools,
+        "account_bindings": account_bindings,
+        "relay_proxy": {
+          "enabled": relay.enabled,
+          "pool_id": relay.pool_id,
+          "node_id": relay.node_id,
+          "bypass_tun": relay.bypass_tun,
+        },
+      }))
+    }
+    "diehao_test_proxy_pool" => {
+      let snap = mgr.get_snapshot().await;
+      let pool_id_arg = args.get("pool_id").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty());
+      let pool_name_arg = args.get("pool_name").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty());
+      let pool = if let Some(pid) = pool_id_arg {
+        snap
+          .proxy_pools
+          .iter()
+          .find(|p| p.id == pid)
+          .ok_or_else(|| format!("未找到代理池 ID「{pid}」"))?
+      } else if let Some(pname) = pool_name_arg {
+        let lower = pname.to_lowercase();
+        snap
+          .proxy_pools
+          .iter()
+          .find(|p| p.name.to_lowercase() == lower)
+          .or_else(|| snap.proxy_pools.iter().find(|p| p.name.to_lowercase().contains(&lower)))
+          .ok_or_else(|| format!("未找到名称匹配「{pname}」的代理池"))?
+      } else {
+        snap
+          .proxy_pools
+          .first()
+          .ok_or_else(|| "当前未配置任何代理池".to_string())?
+      };
+      let target_provider = args
+        .get("provider_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("muse");
+      let mut results = mgr
+        .test_proxy_pool(
+          app,
+          target_provider,
+          &pool.proxies,
+          Some(pool.subscription_nodes.clone()),
+          pool.bypass_tun,
+          None,
+        )
+        .await?;
+      results.sort_by(|a, b| {
+        b.ok
+          .cmp(&a.ok)
+          .then_with(|| a.latency_ms.cmp(&b.latency_ms))
+      });
+      let items: Vec<Value> = results
+        .into_iter()
+        .map(|r| {
+          let label = r
+            .node_id
+            .as_deref()
+            .and_then(|nid| pool.subscription_nodes.iter().find(|n| n.id == nid))
+            .map(|n| n.name.clone())
+            .unwrap_or_else(|| redact_proxy_uri_for_mcp(&r.proxy));
+          json!({
+            "node_id": r.node_id,
+            "label": label,
+            "ok": r.ok,
+            "latency_ms": r.latency_ms,
+            "message": r.message,
+          })
+        })
+        .collect();
+      Ok(json!({
+        "pool_id": pool.id,
+        "pool_name": pool.name,
+        "target_provider": target_provider,
+        "ok_count": items.iter().filter(|x| x.get("ok").and_then(|v| v.as_bool()).unwrap_or(false)).count(),
+        "total": items.len(),
+        "results": items,
+      }))
+    }
+    "diehao_check_accounts_proxy_health" => {
+      let target_provider = args
+        .get("provider_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("muse");
+      let snap = mgr.get_snapshot().await;
+      let res = mgr.check_accounts_proxy_health(target_provider).await?;
+      let items: Vec<Value> = res
+        .into_iter()
+        .map(|h| {
+          let alias = snap
+            .accounts
+            .iter()
+            .find(|a| a.provider_id == h.provider_id && a.uuid == h.uuid)
+            .map(|a| a.alias.clone())
+            .unwrap_or_else(|| h.uuid.clone());
+          json!({
+            "provider_id": h.provider_id.as_str(),
+            "account_uuid": h.uuid,
+            "alias": alias,
+            "configured": h.configured,
+            "ok": h.ok,
+            "latency_ms": h.latency_ms,
+            "route_label": h.route_label,
+            "message": h.message,
+          })
+        })
+        .collect();
+      Ok(json!({
+        "provider_id": target_provider,
+        "count": items.len(),
+        "results": items,
+      }))
+    }
+    "diehao_set_account_proxy" => {
+      let snap_before = mgr.get_snapshot().await;
+      let acc = resolve_target_account(
+        &snap_before.accounts,
+        args.get("account_uuid").and_then(|v| v.as_str()),
+        args.get("alias").and_then(|v| v.as_str()),
+        args.get("provider_id").and_then(|v| v.as_str()),
+      )?
+      .clone();
+
+      let rotate_session = args.get("rotate_session").and_then(|v| v.as_bool()).unwrap_or(false);
+      let clear_proxy = args.get("clear_proxy").and_then(|v| v.as_bool()).unwrap_or(false);
+
+      let snap_after = if rotate_session {
+        mgr
+          .rotate_account_proxy_session(app, acc.provider_id.as_str(), &acc.uuid)
+          .await?
+      } else if clear_proxy {
+        mgr
+          .update_account_settings(
+            app,
+            acc.provider_id.as_str(),
+            &acc.uuid,
+            &acc.alias,
+            Some(""),
+            None,
+            Some(""),
+            Some(""),
+            Some(false),
+          )
+          .await?
+      } else {
+        let pool_id_arg = args.get("proxy_pool_id").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty());
+        let pool_name_arg = args.get("proxy_pool_name").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty());
+        let resolved_pool = if let Some(pid) = pool_id_arg {
+          Some(
+            snap_before
+              .proxy_pools
+              .iter()
+              .find(|p| p.id == pid)
+              .ok_or_else(|| format!("未找到代理池 ID「{pid}」"))?,
+          )
+        } else if let Some(pname) = pool_name_arg {
+          let lower = pname.to_lowercase();
+          Some(
+            snap_before
+              .proxy_pools
+              .iter()
+              .find(|p| p.name.to_lowercase() == lower)
+              .or_else(|| snap_before.proxy_pools.iter().find(|p| p.name.to_lowercase().contains(&lower)))
+              .ok_or_else(|| format!("未找到名称匹配「{pname}」的代理池"))?,
+          )
+        } else if let Some(cur_pid) = acc.proxy_pool_id.as_deref() {
+          snap_before.proxy_pools.iter().find(|p| p.id == cur_pid)
+        } else {
+          None
+        };
+
+        let target_pool = resolved_pool
+          .ok_or_else(|| "请提供 proxy_pool_id / proxy_pool_name，或设置 clear_proxy=true / rotate_session=true".to_string())?;
+
+        let node_id_arg = args.get("proxy_pool_node_id").and_then(|v| v.as_str()).map(str::trim);
+        let node_name_arg = args.get("proxy_pool_node_name").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty());
+        let resolved_node_id: Option<String> = if let Some(nid) = node_id_arg {
+          if nid.is_empty() {
+            Some(String::new())
+          } else {
+            if !target_pool.subscription_nodes.iter().any(|n| n.id == nid) {
+              return Err(format!("代理池「{}」中未找到节点 ID「{nid}」", target_pool.name));
+            }
+            Some(nid.to_string())
+          }
+        } else if let Some(nname) = node_name_arg {
+          let lower = nname.to_lowercase();
+          let matched = target_pool
+            .subscription_nodes
+            .iter()
+            .find(|n| n.name.to_lowercase() == lower)
+            .or_else(|| target_pool.subscription_nodes.iter().find(|n| n.name.to_lowercase().contains(&lower)))
+            .ok_or_else(|| format!("代理池「{}」中未找到名称匹配「{nname}」的节点", target_pool.name))?;
+          Some(matched.id.clone())
+        } else {
+          Some(String::new())
+        };
+
+        mgr
+          .update_account_settings(
+            app,
+            acc.provider_id.as_str(),
+            &acc.uuid,
+            &acc.alias,
+            None,
+            None,
+            Some(&target_pool.id),
+            resolved_node_id.as_deref(),
+            Some(false),
+          )
+          .await?
+      };
+
+      let updated = snap_after
+        .accounts
+        .iter()
+        .find(|a| a.provider_id == acc.provider_id && a.uuid == acc.uuid);
+      Ok(json!({
+        "ok": true,
+        "account_uuid": acc.uuid,
+        "alias": acc.alias,
+        "provider_id": acc.provider_id.as_str(),
+        "proxy_pool_id": updated.and_then(|a| a.proxy_pool_id.clone()),
+        "proxy_pool_node_id": updated.and_then(|a| a.proxy_pool_node_id.clone()),
+        "proxy_session_nonce": updated.and_then(|a| a.proxy_session_nonce.clone()),
+      }))
+    }
+    "diehao_get_group_messages" => {
+      let snap = mgr.get_snapshot().await;
+      let group = resolve_target_group_for_mcp(&snap.group_chats, args)?;
+      let limit = args
+        .get("limit")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(15)
+        .clamp(1, 50) as usize;
+      let start = group.messages.len().saturating_sub(limit);
+      let items: Vec<Value> = group.messages[start..]
+        .iter()
+        .map(|m| {
+          let clipped: String = m.content.chars().take(1500).collect();
+          json!({
+            "msg_id": m.id,
+            "role": m.role,
+            "sender_name": m.sender_name,
+            "sender": m.sender.as_ref().map(|s| format!("{}:{}", s.provider_id.as_str(), s.uuid)),
+            "status": m.status,
+            "stage_label": m.stage_label,
+            "error": m.error,
+            "content": clipped,
+            "created_at_ms": m.created_at_ms,
+          })
+        })
+        .collect();
+      Ok(json!({
+        "group_id": group.id,
+        "group_name": group.name,
+        "workflow_mode": group.workflow_mode,
+        "total_messages": group.messages.len(),
+        "returned": items.len(),
+        "messages": items,
+      }))
+    }
+    "diehao_stop_group" => {
+      let snap = mgr.get_snapshot().await;
+      let group = resolve_target_group_for_mcp(&snap.group_chats, args)?;
+      let gid = group.id.clone();
+      let gname = group.name.clone();
+      mgr.stop_group_relay(app, gid.clone()).await?;
+      Ok(json!({
+        "ok": true,
+        "group_id": gid,
+        "group_name": gname,
+        "message": "已紧急停止该群聊当前运行/排队中的回合",
+      }))
+    }
+    "diehao_reset_group_thread" => {
+      let snap = mgr.get_snapshot().await;
+      let group = resolve_target_group_for_mcp(&snap.group_chats, args)?;
+      let gid = group.id.clone();
+      let gname = group.name.clone();
+      let member_key = resolve_group_member_key_for_mcp(&snap, group, args)?;
+      mgr.reset_group_thread_binding(gid.clone(), member_key.clone()).await?;
+      Ok(json!({
+        "ok": true,
+        "group_id": gid,
+        "group_name": gname,
+        "reset_member": format!("{}:{}", member_key.provider_id.as_str(), member_key.uuid),
+      }))
+    }
+    "diehao_update_group_workflow" => {
+      let snap = mgr.get_snapshot().await;
+      let group = resolve_target_group_for_mcp(&snap.group_chats, args)?;
+      let gid = group.id.clone();
+      let gname = group.name.clone();
+      let raw_mode = args
+        .get("workflow_mode")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+      let mode = match raw_mode.as_str() {
+        "parallel" => GroupWorkflowMode::Parallel,
+        "commander" => GroupWorkflowMode::Commander,
+        "review" => GroupWorkflowMode::Review,
+        "a2a_relay" | "a2a" => GroupWorkflowMode::A2aRelay,
+        _ => return Err("workflow_mode 仅支持 parallel / commander / review / a2a_relay".to_string()),
+      };
+      let hops = args
+        .get("max_relay_hops")
+        .and_then(|v| v.as_u64())
+        .map(|n| n.clamp(1, 15) as u8)
+        .unwrap_or(group.max_relay_hops.clamp(1, 15));
+      let commander = if args.get("commander_alias").and_then(|v| v.as_str()).is_some_and(|s| !s.trim().is_empty()) {
+        let mut fake = serde_json::Map::new();
+        fake.insert("member_alias".to_string(), args["commander_alias"].clone());
+        Some(resolve_group_member_key_for_mcp(&snap, group, &Value::Object(fake))?)
+      } else {
+        group.commander.clone()
+      };
+      mgr
+        .update_group_workflow(gid.clone(), mode, hops, commander.clone(), None, None, None)
+        .await?;
+      Ok(json!({
+        "ok": true,
+        "group_id": gid,
+        "group_name": gname,
+        "workflow_mode": mode,
+        "max_relay_hops": hops,
+        "commander": commander.map(|c| format!("{}:{}", c.provider_id.as_str(), c.uuid)),
+      }))
+    }
     other => Err(format!("未知的叠号 MCP 工具: {other}")),
   }
+}
+
+fn redact_proxy_uri_for_mcp(raw: &str) -> String {
+  if let Ok(mut parsed) = url::Url::parse(raw.trim()) {
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+      let _ = parsed.set_username("***");
+      let _ = parsed.set_password(None);
+    }
+    return parsed.to_string();
+  }
+  raw.chars().take(48).collect()
+}
+
+fn resolve_target_group_for_mcp<'a>(
+  groups: &'a [GroupChatRecord],
+  args: &Value,
+) -> Result<&'a GroupChatRecord, String> {
+  let gid_arg = args.get("group_id").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty());
+  let gname_arg = args.get("group_name").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty());
+  if let Some(gid) = gid_arg {
+    groups
+      .iter()
+      .find(|g| g.id == gid)
+      .ok_or_else(|| format!("未找到群聊 ID「{gid}」"))
+  } else if let Some(gname) = gname_arg {
+    let lower = gname.to_lowercase();
+    groups
+      .iter()
+      .find(|g| g.name.to_lowercase() == lower)
+      .or_else(|| groups.iter().find(|g| g.name.to_lowercase().contains(&lower)))
+      .ok_or_else(|| format!("未找到名称匹配「{gname}」的群聊"))
+  } else {
+    Err("请至少提供 group_id 或 group_name".to_string())
+  }
+}
+
+fn resolve_group_member_key_for_mcp(
+  snap: &crate::session_manager::ManagerSnapshot,
+  group: &GroupChatRecord,
+  args: &Value,
+) -> Result<AccountKey, String> {
+  if let (Some(pid_raw), Some(uid_raw)) = (
+    args.get("provider_id").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()),
+    args.get("account_uuid").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()),
+  ) {
+    let pid = ProviderId::parse(pid_raw).ok_or_else(|| format!("无效的平台标识「{pid_raw}」"))?;
+    return Ok(AccountKey {
+      provider_id: pid,
+      uuid: uid_raw.to_string(),
+    });
+  }
+  let alias_arg = args
+    .get("member_alias")
+    .or_else(|| args.get("alias"))
+    .and_then(|v| v.as_str())
+    .map(str::trim)
+    .filter(|s| !s.is_empty())
+    .ok_or_else(|| "请提供 member_alias，或同时提供 provider_id 和 account_uuid".to_string())?;
+  let lower = alias_arg.to_lowercase();
+  let mut partial_hit: Option<AccountKey> = None;
+  for mk in &group.members {
+    let name = if mk.provider_id.is_external() {
+      snap
+        .external_agents
+        .iter()
+        .find(|e| e.id == mk.uuid)
+        .map(|e| e.name.as_str())
+        .unwrap_or("")
+    } else {
+      snap
+        .accounts
+        .iter()
+        .find(|a| a.provider_id == mk.provider_id && a.uuid == mk.uuid)
+        .map(|a| a.alias.as_str())
+        .unwrap_or("")
+    };
+    let nl = name.to_lowercase();
+    if nl == lower {
+      return Ok(mk.clone());
+    }
+    if partial_hit.is_none() && nl.contains(&lower) {
+      partial_hit = Some(mk.clone());
+    }
+  }
+  partial_hit.ok_or_else(|| format!("群聊「{}」中未找到匹配「{alias_arg}」的成员", group.name))
 }
 
 pub struct LocalMcpServerRuntime {
