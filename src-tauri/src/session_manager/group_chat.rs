@@ -4425,7 +4425,7 @@ impl SessionManager {
               continue;
             }
             peer_labels.push(Self::format_safe_speaker_label(raw_alias, Some(mk)));
-            if peer_labels.len() >= 6 {
+            if peer_labels.len() >= MAX_GROUP_MEMBERS {
               break;
             }
           }

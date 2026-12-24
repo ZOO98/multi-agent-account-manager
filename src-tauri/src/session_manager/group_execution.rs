@@ -3988,16 +3988,102 @@ impl SessionManager {
           if idx > 0 {
             tokio::time::sleep(std::time::Duration::from_millis((idx as u64) * 150)).await;
           }
-          manager
-            .run_group_member_turn_with_failover(
-              app, group_id, &member, &msg_id, user_msg_id, prompt,
-              Some(&instruction),
-              None,
-              None,
-              round,
-              None,
-            )
-            .await
+          let turn_fut = manager.run_group_member_turn_with_failover(
+            app, group_id, &member, &msg_id, user_msg_id, prompt,
+            Some(&instruction),
+            None,
+            None,
+            round,
+            None,
+          );
+          let watchdog_fut = async {
+            let poll_interval = std::time::Duration::from_secs(2);
+            let idle_limit = std::time::Duration::from_secs(90);
+            let hard_limit = std::time::Duration::from_secs(300);
+            let mut last_progress = tokio::time::Instant::now();
+            let mut active_elapsed = std::time::Duration::ZERO;
+            let mut last_fp: Option<(GroupReplyStatus, usize, Option<String>, bool)> = None;
+            loop {
+              tokio::time::sleep(poll_interval).await;
+              let fp = {
+                let locked = manager.inner.lock().await;
+                locked
+                  .store
+                  .group_chats
+                  .iter()
+                  .find(|g| g.id == *group_id)
+                  .and_then(|g| g.messages.iter().find(|m| m.id == msg_id))
+                  .map(|m| {
+                    (
+                      m.status,
+                      m.content.len(),
+                      m.stage_label.clone(),
+                      m.pending_approval.is_some(),
+                    )
+                  })
+              };
+              let Some(cur) = fp else {
+                std::future::pending::<()>().await;
+                unreachable!();
+              };
+              if matches!(
+                cur.0,
+                GroupReplyStatus::Done | GroupReplyStatus::Error | GroupReplyStatus::NeedsAuth
+              ) {
+                std::future::pending::<()>().await;
+                unreachable!();
+              }
+              if cur.0 == GroupReplyStatus::WaitingApproval || cur.3 {
+                last_progress = tokio::time::Instant::now();
+                last_fp = Some(cur);
+                continue;
+              }
+              active_elapsed += poll_interval;
+              if last_fp.as_ref() != Some(&cur) {
+                last_fp = Some(cur);
+                last_progress = tokio::time::Instant::now();
+              }
+              if last_progress.elapsed() >= idle_limit {
+                return "响应无进展超时（90秒），已自动跳过以继续汇总".to_string();
+              }
+              if active_elapsed >= hard_limit {
+                return "单轮任务执行超时（300秒），已自动跳过以继续汇总".to_string();
+              }
+            }
+          };
+          tokio::select! {
+            _ = turn_fut => {}
+            timeout_reason = watchdog_fut => {
+              let already_final = {
+                let locked = manager.inner.lock().await;
+                locked
+                  .store
+                  .group_chats
+                  .iter()
+                  .find(|g| g.id == *group_id)
+                  .and_then(|g| g.messages.iter().find(|m| m.id == msg_id))
+                  .is_some_and(|m| {
+                    matches!(
+                      m.status,
+                      GroupReplyStatus::Done | GroupReplyStatus::Error | GroupReplyStatus::NeedsAuth
+                    )
+                  })
+              };
+              if !already_final {
+                manager
+                  .update_group_message_state(
+                    app,
+                    group_id,
+                    &msg_id,
+                    GroupReplyStatus::Error,
+                    None,
+                    Some(Some(timeout_reason)),
+                    true,
+                  )
+                  .await;
+              }
+            }
+          }
         }
         });
         futures_util::future::join_all(worker_futs).await;

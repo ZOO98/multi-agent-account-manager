@@ -44,7 +44,7 @@ struct DispatchItem {
   task: String,
 }
 
-const MAX_DISPATCHES_PER_ROUND: usize = 6;
+const MAX_DISPATCHES_PER_ROUND: usize = 30;
 
 pub fn slot_label(index: usize) -> String {
   if index < 26 {
@@ -893,5 +893,31 @@ mod tests {
       out,
       "安排如下：\n@brave.heart.jie@gmail.com(Muse): 负责框架\n@小李：负责文档\n请@brave.heart.jie@gmail.com(Muse)注意保留 @API 和 user@A.com 原样。"
     );
+  }
+
+  #[test]
+  fn parse_commander_plan_supports_more_than_six_workers_per_round() {
+    let cmd = mk(ProviderId::muse(), "0");
+    let workers: Vec<CommanderWorker> = (1..=10)
+      .map(|i| {
+        let name = format!("成员{i}");
+        cwd(
+          mk(ProviderId::api(), &i.to_string()),
+          &slot_label(i - 1),
+          &name,
+          "API",
+          &name,
+          None,
+        )
+      })
+      .collect();
+    let reply = (1..=10)
+      .map(|i| format!("@成员{i}: 回复报到"))
+      .collect::<Vec<_>>()
+      .join("\n");
+    let CommanderPlan::Dispatch { tasks, .. } = parse_commander_plan(&reply, &workers, &cmd) else {
+      panic!("expected dispatch for 10 workers");
+    };
+    assert_eq!(tasks.len(), 10);
   }
 }
