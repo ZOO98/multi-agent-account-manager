@@ -3822,7 +3822,48 @@ impl SessionManager {
                     || (existing_msg.media.is_empty() && !message.media.is_empty())
                 };
                 if should_update {
+                  let preserved_task = existing_msg.task.clone();
+                  let preserved_hop_depth = existing_msg.hop_depth;
+                  let preserved_reply_to_id = existing_msg.reply_to_id.clone();
+                  let preserved_targets = existing_msg.targets.clone();
+                  let preserved_stage_label = existing_msg.stage_label.clone();
+                  let preserved_media = existing_msg.media.clone();
+                  let preserved_created_at = existing_msg.created_at_ms;
                   *existing_msg = message;
+                  if existing_msg.task.is_none() && preserved_task.is_some() {
+                    existing_msg.task = preserved_task;
+                  }
+                  if existing_msg.hop_depth == 0 && preserved_hop_depth > 0 {
+                    existing_msg.hop_depth = preserved_hop_depth;
+                  }
+                  if existing_msg.reply_to_id.is_none() && preserved_reply_to_id.is_some() {
+                    existing_msg.reply_to_id = preserved_reply_to_id;
+                  }
+                  if existing_msg.targets.is_empty() && !preserved_targets.is_empty() {
+                    existing_msg.targets = preserved_targets;
+                  }
+                  if existing_msg.stage_label.is_none() {
+                    if let Some(prev_stage) =
+                      preserved_stage_label.filter(|s| s != "电脑端输出中…")
+                    {
+                      existing_msg.stage_label = Some(prev_stage);
+                    } else if incoming_terminal
+                      && existing_msg.hop_depth > 0
+                      && existing_msg
+                        .task
+                        .as_ref()
+                        .is_some_and(|t| t.kind == GroupTaskKind::CommanderWorker)
+                    {
+                      existing_msg.stage_label =
+                        Some(format!("指挥派单 · R{}", existing_msg.hop_depth));
+                    }
+                  }
+                  if existing_msg.media.is_empty() && !preserved_media.is_empty() {
+                    existing_msg.media = preserved_media;
+                  }
+                  if awaiting_relay && preserved_created_at > 0 {
+                    existing_msg.created_at_ms = preserved_created_at;
+                  }
                   changed = true;
                 } else if media_merged {
                   changed = true;
@@ -4864,26 +4905,32 @@ impl SessionManager {
         let _ = stream_handle.await;
 
         let final_msg = match exec_res {
-          Ok(final_text) => GroupChatMessage {
-            id: relay.msg_id.clone(),
-            role: "assistant".to_string(),
-            sender: Some(relay.member_key.clone()),
-            sender_name: relay.ext.name.clone(),
-            content: final_text,
-            created_at_ms: now_ms(),
-            status: GroupReplyStatus::Done,
-            targets: Vec::new(),
-            error: None,
-            stage_label: None,
-            hop_depth: 0,
-            auto_routed_channel: None,
-            media: Vec::new(),
-            pending_approval: None,
-            remote_id: None,
-            note_actions: Vec::new(),
-            reply_to_id: None,
-            task: None,
-          },
+          Ok(final_text) => {
+            let dummy_pid = ProviderId::parse("api").unwrap_or_else(ProviderId::muse);
+            let (clean_text, ext_media) = mgr_gr
+              .process_reply_text_and_media(final_text, Vec::new(), &dummy_pid, None, "")
+              .await;
+            GroupChatMessage {
+              id: relay.msg_id.clone(),
+              role: "assistant".to_string(),
+              sender: Some(relay.member_key.clone()),
+              sender_name: relay.ext.name.clone(),
+              content: clean_text,
+              created_at_ms: now_ms(),
+              status: GroupReplyStatus::Done,
+              targets: Vec::new(),
+              error: None,
+              stage_label: None,
+              hop_depth: 0,
+              auto_routed_channel: None,
+              media: ext_media,
+              pending_approval: None,
+              remote_id: None,
+              note_actions: Vec::new(),
+              reply_to_id: None,
+              task: None,
+            }
+          }
           Err(err_text) => GroupChatMessage {
             id: relay.msg_id.clone(),
             role: "assistant".to_string(),
@@ -4905,15 +4952,52 @@ impl SessionManager {
             task: None,
           },
         };
-        Self::spawn_self_hosted_event_push(
+        let local_snap = {
+          let mut locked = mgr_gr.inner.lock().await;
+          let mut updated_local = false;
+          if let Some(grp) = locked
+            .store
+            .group_chats
+            .iter_mut()
+            .find(|g| g.id == relay.group_id)
+          {
+            if let Some(existing) = grp.messages.iter_mut().find(|m| m.id == final_msg.id) {
+              existing.content = final_msg.content.clone();
+              existing.status = final_msg.status;
+              existing.error = final_msg.error.clone();
+              if !final_msg.media.is_empty() {
+                existing.media = final_msg.media.clone();
+              }
+              updated_local = true;
+            } else {
+              grp.messages.push(final_msg.clone());
+              grp.messages.sort_by_key(|m| m.created_at_ms);
+              updated_local = true;
+            }
+            if updated_local {
+              let _ = locked.persist_message(&final_msg.id);
+            }
+          }
+          if updated_local {
+            Some(Self::snapshot_from_locked(&locked))
+          } else {
+            None
+          }
+        };
+        if let Some(snap) = local_snap {
+          mgr_gr.emit_snapshot(&app_gr, &snap);
+        }
+        let sync_msg = Self::sanitize_sync_message_for_event(&final_msg);
+        Self::spawn_self_hosted_event_push_with_media(
           &app_gr,
           &webdav_cfg,
           &mgr_gr.self_hosted_rt,
+          Some(app_data_dir),
           "group_message_upsert",
           format!("{}:{}", relay.group_id, relay.msg_id),
           crate::self_hosted_sync::SyncEventPayload::GroupMessageUpsert {
             group_id: relay.group_id,
-            message: final_msg,
+            message: sync_msg,
           },
         );
       });

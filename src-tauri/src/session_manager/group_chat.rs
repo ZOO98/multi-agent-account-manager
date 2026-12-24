@@ -4661,6 +4661,87 @@ impl SessionManager {
     };
     Some((system_section, user_section, full_prompt, fingerprint, context_ids))
   }
+
+  pub(crate) async fn deliver_local_files_to_group(
+    &self,
+    app: &AppHandle,
+    group_id: &str,
+    sender_name: &str,
+    caption: &str,
+    attachments: Vec<crate::protocol_client::DirectUploadAttachment>,
+  ) -> Result<(String, Vec<GroupMediaAttachment>), String> {
+    if attachments.is_empty() {
+      return Err("至少需要提供一个本地文件".to_string());
+    }
+    let clean_sender = {
+      let s = sender_name.trim();
+      if s.is_empty() { "本机文件投递" } else { s }.to_string()
+    };
+    let clean_caption = caption.trim().to_string();
+    let (msg_id, media, snap) = {
+      let mut locked = self.inner.lock().await;
+      let g_idx = locked
+        .store
+        .group_chats
+        .iter()
+        .position(|g| g.id == group_id)
+        .ok_or_else(|| format!("未找到群聊 ID「{group_id}」"))?;
+      let cached_media = Self::cache_user_upload_attachments(&locked.app_data_dir, &attachments)?;
+      let content = if clean_caption.is_empty() {
+        let names = cached_media
+          .iter()
+          .filter_map(|m| m.name.as_deref())
+          .collect::<Vec<_>>()
+          .join("、");
+        format!("已投递本地文件：{names}")
+      } else {
+        clean_caption
+      };
+      let msg_id = Uuid::new_v4().hyphenated().to_string();
+      let msg = GroupChatMessage {
+        id: msg_id.clone(),
+        role: "assistant".to_string(),
+        sender: None,
+        sender_name: clean_sender,
+        content,
+        created_at_ms: now_ms(),
+        status: GroupReplyStatus::Done,
+        targets: Vec::new(),
+        error: None,
+        stage_label: Some("文件投递".to_string()),
+        hop_depth: 0,
+        auto_routed_channel: None,
+        media: cached_media.clone(),
+        pending_approval: None,
+        remote_id: None,
+        note_actions: Vec::new(),
+        reply_to_id: None,
+        task: None,
+      };
+      locked.store.group_chats[g_idx].messages.push(msg.clone());
+      if let Err(err) = locked.persist_message(&msg_id) {
+        locked.store.group_chats[g_idx].messages.pop();
+        return Err(err);
+      }
+      let sync_msg = Self::sanitize_sync_message_for_event(&msg);
+      self.mark_store_dirty();
+      Self::spawn_self_hosted_event_push_with_media(
+        app,
+        &locked.store.settings.webdav,
+        &self.self_hosted_rt,
+        Some(locked.app_data_dir.clone()),
+        "group_message_upsert",
+        format!("{}:{}", group_id, sync_msg.id),
+        crate::self_hosted_sync::SyncEventPayload::GroupMessageUpsert {
+          group_id: group_id.to_string(),
+          message: sync_msg,
+        },
+      );
+      (msg_id, cached_media, Self::snapshot_from_locked(&locked))
+    };
+    self.emit_snapshot(app, &snap);
+    Ok((msg_id, media))
+  }
 }
 
 #[cfg(test)]
