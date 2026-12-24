@@ -2759,7 +2759,7 @@ mod tests {
   #[test]
   fn diehao_mcp_tools_list_and_account_sanitization() {
     let tools = diehao_tools_to_mcp_list();
-    assert_eq!(tools.len(), 12);
+    assert_eq!(tools.len(), 20);
     for expected in [
       "diehao_list_accounts",
       "diehao_ask_account",
@@ -2769,6 +2769,14 @@ mod tests {
       "diehao_send_group",
       "diehao_list_notes",
       "diehao_upsert_note",
+      "diehao_list_proxies",
+      "diehao_test_proxy_pool",
+      "diehao_check_accounts_proxy_health",
+      "diehao_set_account_proxy",
+      "diehao_get_group_messages",
+      "diehao_stop_group",
+      "diehao_reset_group_thread",
+      "diehao_update_group_workflow",
       "diehao_studio_list_projects",
       "diehao_studio_create_workflow",
       "diehao_studio_run_workflow",
@@ -2776,6 +2784,7 @@ mod tests {
     ] {
       assert!(tools.iter().any(|t| t["name"] == expected), "missing {expected}");
     }
+    assert!(!redact_proxy_uri_for_mcp("http://user:supersecret@1.2.3.4:8080").contains("supersecret"));
     let acc = AccountRecord {
       provider_id: crate::providers::ProviderId::muse(),
       uuid: "u-123".to_string(),
