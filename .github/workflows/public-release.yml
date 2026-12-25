@@ -183,7 +183,7 @@ jobs:
           if-no-files-found: error
 
   publish:
-    if: ${{ inputs.publish_release != false }}
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.publish_release != false }}
     needs: [windows, android]
     runs-on: ubuntu-24.04
     steps:
