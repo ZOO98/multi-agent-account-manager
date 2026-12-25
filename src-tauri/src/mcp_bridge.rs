@@ -1387,34 +1387,56 @@ async fn snapshot_task_result(
 ) -> Value {
   let snap = mgr.get_snapshot().await;
   if rec.kind == "direct" {
-    let msg_opt = snap
-      .cue_direct_chats
-      .iter()
-      .find(|c| {
-        c.provider_id
-          .as_ref()
-          .map(|p| p.as_str())
-          .unwrap_or("cue")
-          == rec.provider_id
-          && c.account_uuid == rec.account_uuid
-      })
-      .and_then(|c| c.messages.iter().find(|m| m.id == rec.assistant_msg_id));
-    if let Some(m) = msg_opt {
-      let done = !is_reply_in_flight(m.status);
-      return json!({
-        "task_id": rec.task_id,
-        "kind": "direct",
-        "done": done,
-        "status": status_to_str(m.status),
-        "account": {
-          "provider_id": rec.provider_id,
-          "account_uuid": rec.account_uuid,
-          "alias": rec.account_alias,
-        },
-        "content": m.content,
-        "media": media_items_to_mcp_json(app, &m.media),
-        "error": m.error,
-      });
+    let chat_opt = snap.cue_direct_chats.iter().find(|c| {
+      c.provider_id
+        .as_ref()
+        .map(|p| p.as_str())
+        .unwrap_or("cue")
+        == rec.provider_id
+        && c.account_uuid == rec.account_uuid
+    });
+    if let Some(chat) = chat_opt {
+      if let Some(start_idx) = chat.messages.iter().position(|m| m.id == rec.assistant_msg_id) {
+        let mut turn_msgs: Vec<&crate::storage::GroupChatMessage> = Vec::new();
+        for m in &chat.messages[start_idx..] {
+          if m.role == "user" {
+            break;
+          }
+          turn_msgs.push(m);
+        }
+        if let Some(last_m) = turn_msgs.last() {
+          let any_in_flight = turn_msgs.iter().any(|m| is_reply_in_flight(m.status));
+          let done = !any_in_flight;
+          let combined_content = if turn_msgs.len() == 1 {
+            last_m.content.clone()
+          } else {
+            turn_msgs
+              .iter()
+              .map(|m| m.content.trim())
+              .filter(|s| !s.is_empty())
+              .collect::<Vec<_>>()
+              .join("\n\n")
+          };
+          let all_media: Vec<crate::storage::GroupMediaAttachment> = turn_msgs
+            .iter()
+            .flat_map(|m| m.media.iter().cloned())
+            .collect();
+          return json!({
+            "task_id": rec.task_id,
+            "kind": "direct",
+            "done": done,
+            "status": status_to_str(last_m.status),
+            "account": {
+              "provider_id": rec.provider_id,
+              "account_uuid": rec.account_uuid,
+              "alias": rec.account_alias,
+            },
+            "content": combined_content,
+            "media": media_items_to_mcp_json(app, &all_media),
+            "error": last_m.error,
+          });
+        }
+      }
     }
     return json!({
       "task_id": rec.task_id,
@@ -1527,15 +1549,53 @@ async fn execute_diehao_mcp_tool(
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "缺少必填参数 prompt".to_string())?;
       let snap_before = mgr.get_snapshot().await;
-      let acc = resolve_target_account(
+      let raw_uuid = args.get("account_uuid").and_then(|v| v.as_str());
+      let raw_alias = args.get("alias").and_then(|v| v.as_str());
+      let raw_pid = args.get("provider_id").and_then(|v| v.as_str());
+      let (pid, target_uuid, target_alias) = match resolve_target_account(
         &snap_before.accounts,
-        args.get("account_uuid").and_then(|v| v.as_str()),
-        args.get("alias").and_then(|v| v.as_str()),
-        args.get("provider_id").and_then(|v| v.as_str()),
-      )?
-      .clone();
+        raw_uuid,
+        raw_alias,
+        raw_pid,
+      ) {
+        Ok(acc) => (
+          acc.provider_id.as_str().to_string(),
+          acc.uuid.clone(),
+          acc.alias.clone(),
+        ),
+        Err(acc_err) => {
+          let ext_opt = snap_before.external_agents.iter().find(|e| {
+            let pid_ok = match raw_pid.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+              None | Some("") | Some("external") => true,
+              Some("api") => e.kind == crate::storage::ExternalAgentKind::OpenaiApi,
+              Some("cli") => e.kind == crate::storage::ExternalAgentKind::LocalCli,
+              _ => false,
+            };
+            if !pid_ok {
+              return false;
+            }
+            if let Some(u) = raw_uuid.map(str::trim).filter(|s| !s.is_empty()) {
+              return e.id.eq_ignore_ascii_case(u);
+            }
+            if let Some(a) = raw_alias.map(str::trim).filter(|s| !s.is_empty()) {
+              let al = a.to_lowercase();
+              let nl = e.name.to_lowercase();
+              return nl == al || nl.contains(&al);
+            }
+            false
+          });
+          if let Some(ext) = ext_opt {
+            let epid = match ext.kind {
+              crate::storage::ExternalAgentKind::OpenaiApi => "api".to_string(),
+              crate::storage::ExternalAgentKind::LocalCli => "cli".to_string(),
+            };
+            (epid, ext.id.clone(), ext.name.clone())
+          } else {
+            return Err(acc_err);
+          }
+        }
+      };
       let attachments = load_local_attachments_for_mcp(args)?;
-      let pid = acc.provider_id.as_str().to_string();
       let prev_ids: std::collections::HashSet<String> = snap_before
         .cue_direct_chats
         .iter()
@@ -1545,12 +1605,12 @@ async fn execute_diehao_mcp_tool(
             .map(|p| p.as_str())
             .unwrap_or("cue")
             == pid
-            && c.account_uuid == acc.uuid
+            && c.account_uuid == target_uuid
         })
         .map(|c| c.messages.iter().map(|m| m.id.clone()).collect())
         .unwrap_or_default();
       let snap_after = mgr
-        .send_direct_message(app, &pid, &acc.uuid, prompt, attachments)
+        .send_direct_message(app, &pid, &target_uuid, prompt, attachments)
         .await?;
       let assistant_msg_id = snap_after
         .cue_direct_chats
@@ -1561,7 +1621,7 @@ async fn execute_diehao_mcp_tool(
             .map(|p| p.as_str())
             .unwrap_or("cue")
             == pid
-            && c.account_uuid == acc.uuid
+            && c.account_uuid == target_uuid
         })
         .and_then(|c| {
           c.messages
@@ -1577,8 +1637,8 @@ async fn execute_diehao_mcp_tool(
         task_id: task_id.clone(),
         kind: "direct".to_string(),
         provider_id: pid,
-        account_uuid: acc.uuid.clone(),
-        account_alias: acc.alias.clone(),
+        account_uuid: target_uuid,
+        account_alias: target_alias,
         group_id: String::new(),
         user_msg_id: String::new(),
         assistant_msg_id,

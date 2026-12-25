@@ -57,7 +57,8 @@ struct EncryptedVaultEnvelope {
   alg: String,
   iv: String,
   tag: String,
-  data: String,
+  #[serde(rename = "ct", alias = "data")]
+  ct: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -185,7 +186,7 @@ pub fn load_vault(vault_dir: &Path) -> Result<VaultStore, String> {
     .decode(env.tag.trim())
     .map_err(|_| "无效的密钥库 AuthTag".to_string())?;
   let ct = base64::engine::general_purpose::STANDARD
-    .decode(env.data.trim())
+    .decode(env.ct.trim())
     .map_err(|_| "无效的密钥库密文".to_string())?;
   if iv.len() != 12 || tag.len() != 16 {
     return Err("密钥库加密参数长度异常".to_string());
@@ -219,7 +220,7 @@ pub fn save_vault(vault_dir: &Path, vault: &VaultStore) -> Result<(), String> {
     alg: "aes-256-gcm".to_string(),
     iv: base64::engine::general_purpose::STANDARD.encode(iv),
     tag: base64::engine::general_purpose::STANDARD.encode(tag),
-    data: base64::engine::general_purpose::STANDARD.encode(ct),
+    ct: base64::engine::general_purpose::STANDARD.encode(ct),
   };
   let store_path = vault_dir.join("vault.enc.json");
   let json_text = serde_json::to_string_pretty(&env).map_err(|e| e.to_string())?;
@@ -841,6 +842,13 @@ mod tests {
     let scrubbed = scrub_secrets("echo=sk_live_supersecret_99999 ok", &loaded, &used);
     assert!(!scrubbed.contains("supersecret"));
     assert!(scrubbed.contains("[REDACTED:sec:demo"));
+    // Verify saved envelope uses `ct` (compatible with diehao-vault-mcp) and `data` alias also loads
+    let raw_enc = fs::read_to_string(tmp.join("vault.enc.json")).unwrap();
+    assert!(raw_enc.contains("\"ct\""));
+    let legacy_enc = raw_enc.replacen("\"ct\"", "\"data\"", 1);
+    fs::write(tmp.join("vault.enc.json"), legacy_enc).unwrap();
+    let loaded_legacy = load_vault(&tmp).unwrap();
+    assert!(loaded_legacy.entries.contains_key("demo"));
     let _ = fs::remove_dir_all(&tmp);
   }
 
