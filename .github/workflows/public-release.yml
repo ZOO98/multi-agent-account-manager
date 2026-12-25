@@ -24,7 +24,13 @@ jobs:
   windows:
     name: Windows (Test + EXE + NSIS)
     runs-on: windows-2025
-    timeout-minutes: 70
+    timeout-minutes: 30
+    env:
+      CARGO_BUILD_JOBS: "2"
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_RELEASE_DEBUG: "0"
+      CARGO_PROFILE_RELEASE_LTO: thin
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "4"
     steps:
       - uses: actions/checkout@v7
         with:
