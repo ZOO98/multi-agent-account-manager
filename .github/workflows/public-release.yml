@@ -100,13 +100,26 @@ jobs:
           workspaces: ./src-tauri -> target
       - run: npm ci
       - run: npm run tauri -- android init --ci --skip-targets-install
-      - name: Configure standalone applicationId and SDK 36
+      - name: Configure ZOO98 applicationId (com.zoo98.diehao), clean app name, and SDK 36
         run: |
           python3 - <<'PY'
           import pathlib, re
+          res_dir = pathlib.Path("src-tauri/gen/android/app/src/main/res")
+          en_strings = res_dir / "values" / "strings.xml"
+          txt_en = en_strings.read_text(encoding="utf-8")
+          for key in ("app_name", "main_activity_title"):
+              txt_en = re.sub(rf'(<string name="{key}">)[^<]*(</string>)', r'\1Diehao\2', txt_en)
+          en_strings.write_text(txt_en, encoding="utf-8")
+          zh_dir = res_dir / "values-zh"
+          zh_dir.mkdir(parents=True, exist_ok=True)
+          txt_zh = txt_en
+          for key in ("app_name", "main_activity_title"):
+              txt_zh = re.sub(rf'(<string name="{key}">)[^<]*(</string>)', r'\1叠号\2', txt_zh)
+          (zh_dir / "strings.xml").write_text(txt_zh, encoding="utf-8")
+
           p = pathlib.Path("src-tauri/gen/android/app/build.gradle.kts")
           txt = p.read_text(encoding="utf-8")
-          txt = re.sub(r'\bapplicationId\s*=\s*"[^"]+"', 'applicationId = "com.ldjx.accountmanager.private"', txt, count=1)
+          txt = re.sub(r'\bapplicationId\s*=\s*"[^"]+"', 'applicationId = "com.zoo98.diehao"', txt, count=1)
           txt = re.sub(r"\bcompileSdk\s*=\s*\d+", "compileSdk = 36", txt)
           txt = re.sub(r"\btargetSdk\s*=\s*\d+", "targetSdk = 36", txt)
           if "isMinifyEnabled = true" not in txt:
@@ -128,7 +141,7 @@ jobs:
             sleep 20
           done
           [ "$ok" -eq 1 ]
-      - name: Sign release APK (uses repo keystore secret if configured, else ephemeral release key)
+      - name: Sign and verify release APK with permanent ZOO98 keystore
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
@@ -136,30 +149,27 @@ jobs:
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           umask 077
+          : "${ANDROID_KEYSTORE_BASE64:?Missing permanent ANDROID_KEYSTORE_BASE64 secret}"
+          : "${ANDROID_KEYSTORE_PASSWORD:?Missing ANDROID_KEYSTORE_PASSWORD secret}"
+          : "${ANDROID_KEY_ALIAS:?Missing ANDROID_KEY_ALIAS secret}"
+          : "${ANDROID_KEY_PASSWORD:?Missing ANDROID_KEY_PASSWORD secret}"
           keystore="$RUNNER_TEMP/android-release.p12"
           aligned="$RUNNER_TEMP/account-manager-aligned.apk"
+          apk="$RUNNER_TEMP/diehao-android-arm64-release.apk"
           trap 'rm -f "$keystore" "$aligned"' EXIT
-          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
-            printf %s "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$keystore"
-            ks_pass="$ANDROID_KEYSTORE_PASSWORD"
-            key_alias="$ANDROID_KEY_ALIAS"
-            key_pass="$ANDROID_KEY_PASSWORD"
-          else
-            keytool -genkeypair -v -storetype PKCS12 -keystore "$keystore" \
-              -alias diehao-public -keyalg RSA -keysize 2048 -validity 10000 \
-              -storepass diehao-public-pass -keypass diehao-public-pass \
-              -dname "CN=Diehao Community, O=ZOO98, C=CN"
-            ks_pass="diehao-public-pass"
-            key_alias="diehao-public"
-            key_pass="diehao-public-pass"
-          fi
+          printf %s "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$keystore"
           unsigned=$(find src-tauri/gen/android/app/build/outputs/apk -path '*/release/*-unsigned.apk' | head -n 1)
+          : "${unsigned:?Missing unsigned APK}"
           "$ANDROID_HOME/build-tools/$BUILD_TOOLS/zipalign" -P 16 -f 4 "$unsigned" "$aligned"
           "$ANDROID_HOME/build-tools/$BUILD_TOOLS/apksigner" sign \
-            --ks "$keystore" --ks-type PKCS12 --ks-key-alias "$key_alias" \
-            --ks-pass "pass:$ks_pass" --key-pass "pass:$key_pass" \
+            --ks "$keystore" --ks-type PKCS12 --ks-key-alias "$ANDROID_KEY_ALIAS" \
+            --ks-pass env:ANDROID_KEYSTORE_PASSWORD --key-pass env:ANDROID_KEY_PASSWORD \
             --v1-signing-enabled true --v2-signing-enabled true --v3-signing-enabled true \
-            --out "$RUNNER_TEMP/diehao-android-arm64-release.apk" "$aligned"
+            --out "$apk" "$aligned"
+          badging=$("$ANDROID_HOME/build-tools/$BUILD_TOOLS/aapt2" dump badging "$apk")
+          echo "$badging" | head -n 5
+          echo "$badging" | grep -q "package: name='com.zoo98.diehao'"
+          "$ANDROID_HOME/build-tools/$BUILD_TOOLS/apksigner" verify --min-sdk-version 24 --verbose "$apk"
       - uses: actions/upload-artifact@v7
         with:
           name: android-arm64-release
