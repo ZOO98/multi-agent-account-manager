@@ -1,3 +1,4 @@
+mod brain_workspace;
 #[cfg(desktop)]
 mod browser_bridge;
 mod butler_tools;
@@ -3449,6 +3450,70 @@ async fn resolve_desktop_approval(
 }
 
 #[tauri::command]
+async fn get_brain_workspace(
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+) -> Result<brain_workspace::BrainWorkspaceSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以读取内置大脑工作区".to_string());
+  }
+  let dir = mgr.app_data_dir().await;
+  brain_workspace::load_workspace_snapshot(&dir)
+}
+
+#[tauri::command]
+async fn save_brain_workspace_file(
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  filename: String,
+  content: String,
+) -> Result<brain_workspace::BrainWorkspaceSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以保存内置大脑工作区文件".to_string());
+  }
+  let dir = mgr.app_data_dir().await;
+  brain_workspace::save_workspace_file(&dir, &filename, &content)
+}
+
+#[tauri::command]
+async fn reset_brain_workspace_defaults(
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  filename: Option<String>,
+) -> Result<brain_workspace::BrainWorkspaceSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以重置内置大脑工作区".to_string());
+  }
+  let dir = mgr.app_data_dir().await;
+  brain_workspace::reset_workspace_defaults(&dir, filename.as_deref())
+}
+
+#[tauri::command]
+async fn open_brain_workspace_dir(
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+) -> Result<String, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以打开内置大脑工作区目录".to_string());
+  }
+  let app_dir = mgr.app_data_dir().await;
+  let ws_dir = brain_workspace::ensure_workspace_initialized(&app_dir)?;
+  #[cfg(target_os = "windows")]
+  {
+    let _ = std::process::Command::new("explorer").arg(&ws_dir).spawn();
+  }
+  #[cfg(target_os = "macos")]
+  {
+    let _ = std::process::Command::new("open").arg(&ws_dir).spawn();
+  }
+  #[cfg(all(unix, not(target_os = "macos")))]
+  {
+    let _ = std::process::Command::new("xdg-open").arg(&ws_dir).spawn();
+  }
+  Ok(ws_dir.to_string_lossy().to_string())
+}
+
+#[tauri::command]
 async fn delete_external_agent(
   app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
@@ -4384,6 +4449,10 @@ pub fn run() {
       append_group_shared_context,
       upsert_external_agent,
       delete_external_agent,
+      get_brain_workspace,
+      save_brain_workspace_file,
+      reset_brain_workspace_defaults,
+      open_brain_workspace_dir,
       fetch_openai_models,
       check_desktop_control_permissions,
       get_desktop_queue_status,

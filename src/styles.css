@@ -17300,3 +17300,88 @@ body.wx-split-dragging {
 .wx-mobile .broadcast-send-actions #modal-broadcast-send-btn {
   width: 100%;
 }
+
+/* Built-in Brain Workspace (SOUL / AGENTS / IDENTITY / USER / MEMORY / skills) */
+.brain-ws-pills-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 8px 0;
+}
+
+.brain-ws-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 10px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--card-bg, var(--surface));
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: border-color 120ms ease, background 120ms ease;
+}
+
+.brain-ws-pill:hover {
+  border-color: var(--accent, #2563eb);
+}
+
+.brain-ws-pill.active {
+  border-color: var(--accent, #2563eb);
+  background: rgba(37, 99, 235, 0.14);
+  color: var(--accent, #2563eb);
+  font-weight: 600;
+}
+
+.brain-ws-rw-tag {
+  font-size: 10px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: rgba(16, 185, 129, 0.14);
+  color: #10b981;
+}
+
+.brain-ws-dirty-dot {
+  color: #f59e0b;
+  font-size: 10px;
+  line-height: 1;
+}
+
+.brain-ws-meta-row {
+  margin-bottom: 6px;
+}
+
+.brain-ws-editor {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.55;
+  min-height: 220px;
+  resize: vertical;
+}
+
+.brain-ws-skills-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.brain-ws-skill-row {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--card-bg, var(--surface));
+  font-size: 12px;
+}
+
+.brain-ws-skill-desc {
+  color: var(--text-muted, #888);
+  flex: 1;
+  min-width: 0;
+  word-break: break-word;
+}

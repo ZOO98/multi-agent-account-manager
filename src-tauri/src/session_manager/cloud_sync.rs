@@ -1278,7 +1278,7 @@ impl SessionManager {
               .filter(|s| !s.is_empty());
             cu.local_brain_agent_keys =
               crate::storage::normalize_local_brain_agent_keys(&cu.local_brain_agent_keys);
-            cu.max_steps = cu.max_steps.clamp(1, 30);
+            cu.max_steps = cu.max_steps.clamp(0, 100);
             locked.store.settings.computer_use = cu;
             restored_app_config = true;
           }

@@ -575,6 +575,29 @@ export interface ExternalAgentRecord {
   systemPrompt?: string | null;
 }
 
+export interface BrainWorkspaceFileEntry {
+  name: string;
+  label: string;
+  description: string;
+  content: string;
+  writableByAgent: boolean;
+  charCount: number;
+}
+
+export interface BrainSkillSummary {
+  name: string;
+  description: string;
+  path: string;
+}
+
+export interface BrainWorkspaceSnapshot {
+  dirPath: string;
+  skillsDirPath: string;
+  files: BrainWorkspaceFileEntry[];
+  skills: BrainSkillSummary[];
+  totalChars: number;
+}
+
 export interface SiteAdapterConfig {
   id: string;
   name: string;

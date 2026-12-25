@@ -4514,15 +4514,32 @@ impl SessionManager {
       group.workflow_mode == GroupWorkflowMode::Commander && stage_clean.is_some();
 
     let external_custom_prompt: Option<String> = if member_key.provider_id.is_external() {
-      locked
+      let ext_opt = locked
         .store
         .external_agents
         .iter()
-        .find(|e| e.account_key() == *member_key)
-        .and_then(|e| e.system_prompt.as_deref())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string)
+        .find(|e| e.account_key() == *member_key);
+      let is_brain_member = ext_opt.is_some_and(|e| {
+        e.id == crate::storage::BUILTIN_BRAIN_AGENT_ID
+          || e.id == crate::storage::MOBILE_BRAIN_AGENT_ID
+      });
+      if is_brain_member {
+        let ws_p = crate::brain_workspace::build_brain_workspace_system_prompt(
+          &locked.app_data_dir,
+          ext_opt.and_then(|e| e.system_prompt.as_deref()),
+        );
+        if ws_p.trim().is_empty() {
+          None
+        } else {
+          Some(ws_p)
+        }
+      } else {
+        ext_opt
+          .and_then(|e| e.system_prompt.as_deref())
+          .map(str::trim)
+          .filter(|s| !s.is_empty())
+          .map(ToString::to_string)
+      }
     } else {
       None
     };

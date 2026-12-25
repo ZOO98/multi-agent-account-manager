@@ -1555,6 +1555,9 @@ impl SessionManager {
         {
           let include_desktop_tools = agent.enable_computer_use && cu_settings.enabled;
           let has_enabled_mcp = mcp_servers.iter().any(|s| s.enabled);
+          let include_butler_tools = crate::butler_tools::should_enable_builtin_butler_tools(agent);
+          let is_brain_agent = agent.id == crate::storage::BUILTIN_BRAIN_AGENT_ID
+            || agent.id == crate::storage::MOBILE_BRAIN_AGENT_ID;
           if include_desktop_tools || has_enabled_mcp {
             let app_prog_ev = app.clone();
             let agent_name_ev = agent.name.clone();
@@ -1564,13 +1567,18 @@ impl SessionManager {
             let gid_ap = group_id.to_string();
             let mid_ap = msg_id.to_string();
             let loop_res = group_transport::execute_openai_computer_use_loop(
+              app,
+              self,
               agent,
               &system_section,
+              &[],
               &user_section,
               &uploads_only,
               &cu_settings,
               &mcp_servers,
               include_desktop_tools,
+              include_butler_tools,
+              is_brain_agent,
               move |step, max_steps, action, partial| {
                 let _ = app_prog_ev.emit(
                   "desktop-control-progress",
@@ -1622,15 +1630,17 @@ impl SessionManager {
               },
             );
             loop_res
-          } else if crate::butler_tools::should_enable_builtin_butler_tools(agent) {
+          } else if include_butler_tools || is_brain_agent {
             crate::butler_tools::execute_openai_butler_tool_loop(
               app,
               self,
               agent,
               &system_section,
+              &[],
               &user_section,
               &uploads_only,
               &mcp_servers,
+              is_brain_agent,
               |partial| {
                 let _ = prog_tx.send(partial);
               },
@@ -1652,15 +1662,19 @@ impl SessionManager {
         #[cfg(not(desktop))]
         {
           let _ = &cu_settings;
-          if crate::butler_tools::should_enable_builtin_butler_tools(agent) {
+          let is_brain_agent = agent.id == crate::storage::BUILTIN_BRAIN_AGENT_ID
+            || agent.id == crate::storage::MOBILE_BRAIN_AGENT_ID;
+          if crate::butler_tools::should_enable_builtin_butler_tools(agent) || is_brain_agent {
             crate::butler_tools::execute_openai_butler_tool_loop(
               app,
               self,
               agent,
               &system_section,
+              &[],
               &user_section,
               &uploads_only,
               &mcp_servers,
+              is_brain_agent,
               |partial| {
                 let _ = prog_tx.send(partial);
               },

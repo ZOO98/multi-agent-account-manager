@@ -445,6 +445,28 @@ pub async fn execute_openai_api_turn_with_attachments<F>(
   system_prompt: &str,
   user_prompt: &str,
   attachments: &[crate::protocol_client::DirectUploadAttachment],
+  on_progress: F,
+) -> Result<String, String>
+where
+  F: FnMut(String),
+{
+  execute_openai_api_turn_with_attachments_and_history(
+    agent,
+    system_prompt,
+    &[],
+    user_prompt,
+    attachments,
+    on_progress,
+  )
+  .await
+}
+
+pub async fn execute_openai_api_turn_with_attachments_and_history<F>(
+  agent: &ExternalAgentRecord,
+  system_prompt: &str,
+  history_turns: &[(String, String)],
+  user_prompt: &str,
+  attachments: &[crate::protocol_client::DirectUploadAttachment],
   mut on_progress: F,
 ) -> Result<String, String>
 where
@@ -465,6 +487,14 @@ where
       "role": "system",
       "content": system_prompt.trim()
     }));
+  }
+  for (role, text) in history_turns {
+    if !text.trim().is_empty() && matches!(role.as_str(), "user" | "assistant") {
+      messages.push(serde_json::json!({
+        "role": role,
+        "content": text
+      }));
+    }
   }
   messages.push(serde_json::json!({
     "role": "user",
@@ -643,14 +673,58 @@ fn prune_old_screenshots(messages: &mut [Value], keep_latest: usize) {
 }
 
 #[cfg(desktop)]
+fn is_known_desktop_tool(name: &str) -> bool {
+  matches!(
+    name,
+    "desktop_ui_tree"
+      | "desktop_screenshot"
+      | "desktop_browser"
+      | "desktop_send_file"
+      | "desktop_clipboard"
+      | "desktop_file"
+      | "desktop_shell"
+      | "desktop_mouse"
+      | "desktop_keyboard"
+      | "desktop_open"
+  )
+}
+
+#[cfg(desktop)]
+fn resolve_discovered_mcp_binding(
+  bindings: &std::collections::HashMap<String, crate::mcp_bridge::DiscoveredMcpBinding>,
+  tool_name: &str,
+) -> Option<crate::mcp_bridge::DiscoveredMcpBinding> {
+  if let Some(exact) = bindings.get(tool_name) {
+    return Some(exact.clone());
+  }
+  let stripped = tool_name.rsplit("__").next().unwrap_or(tool_name);
+  let mut matched: Option<&crate::mcp_bridge::DiscoveredMcpBinding> = None;
+  for b in bindings.values() {
+    if b.remote_name == tool_name || b.remote_name == stripped {
+      if matched.is_some() {
+        return None;
+      }
+      matched = Some(b);
+    }
+  }
+  matched.cloned()
+}
+
+#[cfg(desktop)]
+#[allow(clippy::too_many_arguments)]
 pub async fn execute_openai_computer_use_loop<FP, FA>(
+  app: &tauri::AppHandle,
+  mgr: &std::sync::Arc<crate::session_manager::SessionManager>,
   agent: &ExternalAgentRecord,
   system_prompt: &str,
+  history_turns: &[(String, String)],
   user_prompt: &str,
   attachments: &[crate::protocol_client::DirectUploadAttachment],
   settings: &ComputerUseSettings,
   mcp_servers: &[crate::storage::McpServerConfig],
   include_desktop_tools: bool,
+  include_butler_tools: bool,
+  include_brain_workspace_tools: bool,
   mut on_progress: FP,
   mut on_request_approval: FA,
 ) -> Result<String, String>
@@ -692,11 +766,27 @@ where
     );
   }
   let (mcp_schemas, mcp_bindings, mcp_warnings) = mcp_pool.discover_enabled_tools(mcp_servers).await;
-  let tools = if include_desktop_tools {
-    crate::mcp_bridge::build_openai_tool_schemas_with_mcp(&desktop_tool_schemas(), &mcp_schemas)
-  } else {
-    mcp_schemas.clone()
-  };
+  let mut base_tools: Vec<Value> = Vec::new();
+  if include_desktop_tools {
+    base_tools.extend(desktop_tool_schemas());
+  }
+  if include_butler_tools {
+    base_tools.extend(crate::butler_tools::builtin_control_tool_schemas());
+  }
+  if include_brain_workspace_tools {
+    base_tools.extend(crate::brain_workspace::brain_workspace_tool_schemas());
+  }
+  let tools = crate::mcp_bridge::build_openai_tool_schemas_with_mcp(&base_tools, &mcp_schemas);
+  let app_data_dir = mgr.app_data_dir().await;
+  let available_tool_names: Vec<String> = tools
+    .iter()
+    .filter_map(|t| {
+      t.get("function")
+        .and_then(|f| f.get("name"))
+        .and_then(|v| v.as_str())
+        .map(ToString::to_string)
+    })
+    .collect();
 
   let mut mcp_server_summary_map: std::collections::BTreeMap<String, usize> =
     std::collections::BTreeMap::new();
@@ -726,6 +816,12 @@ where
     format!("\n\n{}", parts.join("\n"))
   };
 
+  let butler_tools_note = if include_butler_tools {
+    "\n\n[叠号原生控制面与 Studio 工具] 你已原生内置叠号控制面工具（`diehao_list_accounts`、`diehao_list_proxies`、`diehao_test_proxy_pool`、`diehao_check_accounts_proxy_health`、`diehao_set_account_proxy`、`diehao_list_groups`、`diehao_get_group_messages`、`diehao_stop_group`、`diehao_reset_group_thread`、`diehao_update_group_workflow`、`diehao_list_notes`、`diehao_upsert_note`）与创意工作台工具（`diehao_studio_list_projects`、`diehao_studio_create_workflow`、`diehao_studio_run_workflow`、`diehao_studio_get_status`），可直接调用，无需模拟点击叠号界面。"
+  } else {
+    ""
+  };
+
   let base_sys = if system_prompt.trim().is_empty() {
     if include_desktop_tools {
       "你是运行在「叠号」中的桌面智能控制助手。"
@@ -740,30 +836,36 @@ where
       "{base_sys}\n\n当前操作系统：{os_label}。\n\
       你可以使用桌面控制工具操作当前电脑。关键规范：\n\
       1. 所有屏幕坐标均使用 0..1000 归一化坐标（左上角 0,0；右下角 1000,1000）。\n\
-      2. 非侵入优先：凡是能通过后台工具（desktop_browser、desktop_file、desktop_shell / CLI / AppleScript、desktop_clipboard 或已挂载的 MCP 扩展工具）完成的任务，优先后台完成，避免抢占用户当前鼠标、键盘与窗口焦点；仅在目标应用没有后台/CLI 接口时再使用 desktop_open / desktop_mouse / desktop_keyboard，并尽量用快捷键以最少步骤完成。\n\
+      2. 非侵入优先：凡是能通过后台工具（叠号原生控制工具、desktop_browser、desktop_file、desktop_shell / CLI / AppleScript、desktop_clipboard 或已挂载的 MCP 扩展工具）完成的任务，优先后台完成，避免抢占用户当前鼠标、键盘与窗口焦点；仅在目标应用没有后台/CLI 接口时再使用 desktop_open / desktop_mouse / desktop_keyboard，并尽量用快捷键以最少步骤完成。\n\
       3. 定位窗口按钮/输入框前，优先调用 desktop_ui_tree 获取原生控件树与精确坐标；需要视觉确认或控件树不足时再调用 desktop_screenshot。\n\
       4. 查找网页文档、下载链接或搜索信息优先调用 desktop_browser（完全后台不弹窗）；目录浏览与文件读写优先使用 desktop_file，仅在必要时使用与 {os_label} 匹配的 desktop_shell 命令。\n\
       5. 严禁通过截屏、鼠标或键盘去操作「叠号」自身聊天窗口！当用户（包含手机端远程对话）要求把电脑上的本地文件、压缩包或图片发回给用户时，直接调用 desktop_send_file(path=\"...\") 原生工具即可，系统会自动把该文件/图片作为消息附件回传到当前对话（并自动加密同步至手机端）。\n\
       6. 用户在当前聊天消息中发出的指令和附带的 [本地附件文件路径] 均已获得明确授权；不要仅因截图中看到叠号自身窗口而向用户重复确认。仅当要把文件发送到**微信等第三方软件**时，才使用 desktop_clipboard / desktop_open / 快捷键粘贴发送。\n\
-      7. 每次仅执行必要动作，完成后直接给出最终结果，不要复述工具调用轨迹。{mcp_summary_note}"
+      7. 每次仅执行必要动作，严禁臆造未注册的工具名；完成后直接给出最终结果，不要复述工具调用轨迹。{butler_tools_note}{mcp_summary_note}"
     )
   } else {
     format!(
-      "{base_sys}\n\n当前操作系统：{os_label}。{mcp_summary_note}\n\
-      每次仅执行必要的 MCP 工具调用，完成后直接给出清晰结果，不要复述多余调用轨迹。"
+      "{base_sys}\n\n当前操作系统：{os_label}。{butler_tools_note}{mcp_summary_note}\n\
+      每次仅执行必要的工具调用，严禁臆造未注册的工具名；完成后直接给出清晰结果，不要复述多余调用轨迹。"
     )
   };
 
-  let mut messages: Vec<Value> = vec![
-    serde_json::json!({
-      "role": "system",
-      "content": full_sys
-    }),
-    serde_json::json!({
-      "role": "user",
-      "content": build_openai_user_content(user_prompt, attachments)
-    }),
-  ];
+  let mut messages: Vec<Value> = vec![serde_json::json!({
+    "role": "system",
+    "content": full_sys
+  })];
+  for (role, text) in history_turns {
+    if !text.trim().is_empty() && matches!(role.as_str(), "user" | "assistant") {
+      messages.push(serde_json::json!({
+        "role": role,
+        "content": text
+      }));
+    }
+  }
+  messages.push(serde_json::json!({
+    "role": "user",
+    "content": build_openai_user_content(user_prompt, attachments)
+  }));
 
   let format_step_label = |s: u32, lim: u32| -> String {
     if lim == 0 {
@@ -961,16 +1063,38 @@ where
         .unwrap_or("{}");
       let args_val: Value = serde_json::from_str(raw_args).unwrap_or_else(|_| serde_json::json!({}));
 
-      let mcp_binding = mcp_bindings.get(&tool_name).cloned();
+      let mcp_binding = resolve_discovered_mcp_binding(&mcp_bindings, &tool_name);
+      let is_brain_ws_tool =
+        include_brain_workspace_tools && crate::brain_workspace::is_brain_workspace_tool(&tool_name);
+      let is_butler_ctrl_tool =
+        include_butler_tools && crate::butler_tools::is_builtin_control_tool(&tool_name);
+      let is_desktop_tool = include_desktop_tools && is_known_desktop_tool(&tool_name);
+
       let risk = if mcp_binding.is_some() {
         DesktopToolRisk::Gui
-      } else {
+      } else if is_brain_ws_tool {
+        DesktopToolRisk::ReadOnly
+      } else if is_butler_ctrl_tool {
+        if crate::butler_tools::is_readonly_builtin_control_tool(&tool_name) {
+          DesktopToolRisk::ReadOnly
+        } else {
+          DesktopToolRisk::Gui
+        }
+      } else if is_desktop_tool {
         classify_tool_risk(&tool_name, &args_val)
+      } else {
+        DesktopToolRisk::ReadOnly
       };
       let summary = if let Some(ref b) = mcp_binding {
         format!("MCP 工具 [{}]：{}", b.server.name, b.remote_name)
-      } else {
+      } else if is_brain_ws_tool {
+        format!("大脑工作区工具：{tool_name}")
+      } else if is_butler_ctrl_tool {
+        format!("叠号控制工具：{tool_name}")
+      } else if is_desktop_tool {
         summarize_tool_call(&tool_name, &args_val)
+      } else {
+        format!("未知工具：{tool_name}")
       };
       let need_approval = match (settings.approval_mode, risk) {
         (_, DesktopToolRisk::ReadOnly) => false,
@@ -1101,7 +1225,22 @@ where
             screenshot_jpeg_b64: None,
             outbound_file: None,
           })
-      } else if include_desktop_tools {
+      } else if is_brain_ws_tool {
+        crate::brain_workspace::execute_brain_workspace_tool(&app_data_dir, &tool_name, &args_val)
+          .map(|val| crate::desktop_tools::DesktopToolOutput {
+            text: serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string()),
+            screenshot_jpeg_b64: None,
+            outbound_file: None,
+          })
+      } else if is_butler_ctrl_tool {
+        crate::butler_tools::execute_builtin_control_tool(app, mgr, &tool_name, &args_val)
+          .await
+          .map(|val| crate::desktop_tools::DesktopToolOutput {
+            text: serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string()),
+            screenshot_jpeg_b64: None,
+            outbound_file: None,
+          })
+      } else if is_desktop_tool {
         crate::desktop_tools::execute_desktop_tool_with_caller(
           &tool_name,
           &args_val,
@@ -1110,7 +1249,10 @@ where
         )
         .await
       } else {
-        Err("当前未开启桌面控制，仅允许调用已接入的 MCP 扩展工具。".to_string())
+        Err(format!(
+          "未注册的工具 `{tool_name}`。请仅从以下已注册工具中选用：{}",
+          available_tool_names.join(", ")
+        ))
       };
       match exec_res {
         Ok(out) => {

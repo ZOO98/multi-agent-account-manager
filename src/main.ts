@@ -76,6 +76,7 @@ import type {
   AiReplyNotificationPayload,
   AppearanceConfig,
   AppearanceDensity,
+  BrainWorkspaceSnapshot,
   BrowserBridgeStatus,
   BrowserBridgeUpdateResponse,
   CachedMediaPayload,
@@ -484,7 +485,7 @@ type ModalMode =
     }
   | {
       kind: "brain";
-      tab: "model" | "computer" | "mcp" | "gateway";
+      tab: "model" | "persona" | "computer" | "mcp" | "gateway";
       nameDraft: string;
       baseUrlDraft: string;
       apiKeyDraft: string;
@@ -493,6 +494,12 @@ type ModalMode =
       supportsVisionDraft: boolean;
       avatarUrlDraft: string;
       systemPromptDraft: string;
+      wsSnapshot?: BrainWorkspaceSnapshot | null;
+      wsActiveFile: string;
+      wsDrafts: Record<string, string>;
+      wsDirtyFiles: Record<string, boolean>;
+      wsSavingFile?: boolean;
+      wsNotice?: string;
       fetchedModels: string[];
       fetchingModels?: boolean;
       cuEnabledDraft: boolean;
@@ -12534,8 +12541,79 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
         <span>${tHtml("支持视觉识图 (Vision · 控电脑截屏识图必需)")}</span>
       </label>
       <div class="setting-field">
-        <label class="modal-desc" for="brain-system-prompt-input">${tHtml("角色系统提示词（System Prompt，留空使用内置管家提示词）")}</label>
-        <textarea id="brain-system-prompt-input" class="modal-textarea" rows="5" maxlength="16000" placeholder="${tHtml("可自定义管家身份、团队分工、汇报风格与执行铁律...")}" ${saving ? "disabled" : ""}>${escapeHtml(bModal.systemPromptDraft)}</textarea>
+        <label class="modal-desc" for="brain-system-prompt-input">${tHtml("附加角色系统提示词（可选，叠加在工作区 SOUL / AGENTS 之后）")}</label>
+        <textarea id="brain-system-prompt-input" class="modal-textarea" rows="4" maxlength="16000" placeholder="${tHtml("可选补充指令；完整人格、执行铁律与长期记忆建议在「人格与记忆」标签页中按文件管理...")}" ${saving ? "disabled" : ""}>${escapeHtml(bModal.systemPromptDraft)}</textarea>
+      </div>
+    `;
+
+    const wsSnap = bModal.wsSnapshot;
+    const wsFiles = wsSnap?.files ?? [];
+    const activeWsFile =
+      wsFiles.find((f) => f.name === bModal.wsActiveFile) ?? wsFiles[0] ?? null;
+    const activeWsName = activeWsFile?.name ?? bModal.wsActiveFile ?? "SOUL.md";
+    const activeWsDraft =
+      bModal.wsDrafts[activeWsName] ?? activeWsFile?.content ?? "";
+    const activeWsDirty = Boolean(bModal.wsDirtyFiles[activeWsName]);
+    const wsFileTabsHtml = wsFiles
+      .map((f) => {
+        const isActive = f.name === activeWsName;
+        const dirty = Boolean(bModal.wsDirtyFiles[f.name]);
+        return `
+          <button class="brain-ws-pill${isActive ? " active" : ""}" data-brain-ws-file="${escapeHtml(f.name)}" type="button" ${saving ? "disabled" : ""}>
+            <span>${escapeHtml(f.name)}</span>
+            ${f.writableByAgent ? `<span class="brain-ws-rw-tag">${tHtml("自动记忆")}</span>` : ""}
+            ${dirty ? `<span class="brain-ws-dirty-dot" title="${tHtml("未保存")}">●</span>` : ""}
+          </button>
+        `;
+      })
+      .join("");
+    const wsSkillsHtml =
+      (wsSnap?.skills?.length ?? 0) === 0
+        ? `<div class="modal-hint">${tHtml("暂无本地技能。可在工作区 skills/<技能名>/SKILL.md 放入技能文档，内置大脑会按需自动加载，不占主上下文。")}</div>`
+        : `<div class="brain-ws-skills-list">${wsSnap!.skills
+            .map(
+              (sk) => `
+                <div class="brain-ws-skill-row">
+                  <span class="ext-cap-badge">${escapeHtml(sk.name)}</span>
+                  <span class="brain-ws-skill-desc">${escapeHtml(sk.description)}</span>
+                </div>
+              `
+            )
+            .join("")}</div>`;
+    const personaTabHtml = `
+      <div class="mcp-section-box">
+        <div class="mcp-section-head">
+          <span class="mcp-section-title">${tHtml("Muse 风格分文件工作区（热加载，每次对话自动生效）")}</span>
+          <span class="cu-perm-pill ok">${tHtml("{0} 字符", wsSnap?.totalChars ?? 0)}</span>
+        </div>
+        <div class="modal-desc">${tHtml("内置大脑按 SOUL → AGENTS → IDENTITY → USER → MEMORY 分层拼装系统提示词；其中 MEMORY.md 与 USER.md 支持大脑在对话中自主沉淀更新。")}</div>
+        <div class="brain-ws-pills-row">${wsFileTabsHtml || `<span class="modal-hint">${tHtml("正在加载工作区…")}</span>`}</div>
+        ${
+          activeWsFile
+            ? `
+              <div class="brain-ws-meta-row">
+                <span class="modal-desc"><strong>${escapeHtml(activeWsFile.name)}</strong> · ${escapeHtml(activeWsFile.label)} — ${escapeHtml(activeWsFile.description)}</span>
+              </div>
+              <textarea id="brain-ws-editor" class="modal-textarea brain-ws-editor" rows="12" maxlength="64000" ${saving || bModal.wsSavingFile ? "disabled" : ""}>${escapeHtml(activeWsDraft)}</textarea>
+              <div class="mcp-btn-row" style="margin-top:8px;">
+                <button id="brain-ws-save-file-btn" class="mini-btn primary" type="button" ${saving || bModal.wsSavingFile ? "disabled" : ""}>${bModal.wsSavingFile ? tHtml("保存中...") : activeWsDirty ? tHtml("保存 {0} *", escapeHtml(activeWsName)) : tHtml("保存 {0}", escapeHtml(activeWsName))}</button>
+                <button id="brain-ws-import-md-btn" class="mini-btn" type="button" ${saving || bModal.wsSavingFile ? "disabled" : ""}>${tHtml("导入 .md")}</button>
+                <input id="brain-ws-import-md-input" type="file" accept=".md,.txt,text/markdown,text/plain" style="display:none;" />
+                <button id="brain-ws-reset-file-btn" class="mini-btn" type="button" ${saving || bModal.wsSavingFile ? "disabled" : ""}>${tHtml("恢复默认")}</button>
+                ${isDesktop ? `<button id="brain-ws-open-dir-btn" class="mini-btn" type="button">${tHtml("打开工作区目录")}</button>` : ""}
+                <button id="brain-ws-refresh-btn" class="mini-btn" type="button">${tHtml("刷新")}</button>
+              </div>
+              ${bModal.wsNotice ? `<div class="mcp-test-ok" style="margin-top:6px;">${escapeHtml(bModal.wsNotice)}</div>` : ""}
+            `
+            : ""
+        }
+      </div>
+      <div class="mcp-section-box">
+        <div class="mcp-section-head">
+          <span class="mcp-section-title">${tHtml("按需加载技能（skills/）")}</span>
+          <span class="cu-perm-pill ok">${tHtml("{0} 个技能", wsSnap?.skills?.length ?? 0)}</span>
+        </div>
+        ${wsSkillsHtml}
       </div>
     `;
 
@@ -12912,6 +12990,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
               ? `
                 <div class="settings-tabs" role="tablist">
                   <button class="settings-tab-btn${activeTab === "model" ? " active" : ""}" data-brain-tab="model" type="button" role="tab" aria-selected="${activeTab === "model" ? "true" : "false"}" ${saving ? "disabled" : ""}>${tHtml("模型配置")}</button>
+                  <button class="settings-tab-btn${activeTab === "persona" ? " active" : ""}" data-brain-tab="persona" type="button" role="tab" aria-selected="${activeTab === "persona" ? "true" : "false"}" ${saving ? "disabled" : ""}>${tHtml("人格与记忆")}</button>
                   <button class="settings-tab-btn${activeTab === "computer" ? " active" : ""}" data-brain-tab="computer" type="button" role="tab" aria-selected="${activeTab === "computer" ? "true" : "false"}" ${saving ? "disabled" : ""}>${tHtml("电脑控制")}</button>
                   <button class="settings-tab-btn${activeTab === "mcp" ? " active" : ""}" data-brain-tab="mcp" type="button" role="tab" aria-selected="${activeTab === "mcp" ? "true" : "false"}" ${saving ? "disabled" : ""}>${tHtml("MCP 扩展")}</button>
                   ${hasProExtensions() ? `<button class="settings-tab-btn${activeTab === "gateway" ? " active" : ""}" data-brain-tab="gateway" type="button" role="tab" aria-selected="${activeTab === "gateway" ? "true" : "false"}" ${saving ? "disabled" : ""}>${tHtml("API 网关")}</button>` : ""}
@@ -12920,12 +12999,13 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
               : `
                 <div class="settings-tabs" role="tablist">
                   <button class="settings-tab-btn${activeTab === "model" ? " active" : ""}" data-brain-tab="model" type="button" role="tab" aria-selected="${activeTab === "model" ? "true" : "false"}" ${saving ? "disabled" : ""}>${tHtml("模型配置")}</button>
+                  <button class="settings-tab-btn${activeTab === "persona" ? " active" : ""}" data-brain-tab="persona" type="button" role="tab" aria-selected="${activeTab === "persona" ? "true" : "false"}" ${saving ? "disabled" : ""}>${tHtml("人格与记忆")}</button>
                   <button class="settings-tab-btn${activeTab === "mcp" ? " active" : ""}" data-brain-tab="mcp" type="button" role="tab" aria-selected="${activeTab === "mcp" ? "true" : "false"}" ${saving ? "disabled" : ""}>${tHtml("MCP 扩展")}</button>
                 </div>
               `
           }
           <div class="settings-tab-body" role="tabpanel">
-            ${activeTab === "computer" ? computerTabHtml : activeTab === "mcp" ? mcpTabHtml : activeTab === "gateway" ? gatewayTabHtml : modelTabHtml}
+            ${activeTab === "persona" ? personaTabHtml : activeTab === "computer" ? computerTabHtml : activeTab === "mcp" ? mcpTabHtml : activeTab === "gateway" ? gatewayTabHtml : modelTabHtml}
           </div>
           ${bModal.error ? `<div id="modal-error-box" class="update-error-box" role="alert">${escapeHtml(tBackend(bModal.error))}</div>` : ""}
           <div class="modal-footer brain-footer">
@@ -16985,7 +17065,7 @@ async function openGroupKnowledgeModal(
   });
 }
 
-async function openBrainModal(initialTab: "model" | "computer" | "mcp" | "gateway" = "model"): Promise<void> {
+async function openBrainModal(initialTab: "model" | "persona" | "computer" | "mcp" | "gateway" = "model"): Promise<void> {
   const cu = snapshot?.settings.computerUse;
   const lm = snapshot?.settings.localMcp;
   const gw = snapshot?.settings.localGateway;
@@ -16997,8 +17077,8 @@ async function openBrainModal(initialTab: "model" | "computer" | "mcp" | "gatewa
   const targetModal: Extract<ModalMode, { kind: "brain" }> = {
     kind: "brain",
     tab: !isDesktop
-      ? initialTab === "mcp"
-        ? "mcp"
+      ? initialTab === "mcp" || initialTab === "persona"
+        ? initialTab
         : "model"
       : !hasProExtensions() && initialTab === "gateway"
         ? "model"
@@ -17011,6 +17091,12 @@ async function openBrainModal(initialTab: "model" | "computer" | "mcp" | "gatewa
     supportsVisionDraft: brain ? Boolean(brain.supportsVision) : true,
     avatarUrlDraft: brain?.avatarUrl ?? "",
     systemPromptDraft: brain?.systemPrompt ?? "",
+    wsSnapshot: null,
+    wsActiveFile: "SOUL.md",
+    wsDrafts: {},
+    wsDirtyFiles: {},
+    wsSavingFile: false,
+    wsNotice: undefined,
     fetchedModels: [],
     cuEnabledDraft: Boolean(cu?.enabled),
     cuApprovalModeDraft: cu?.approvalMode ?? "auto_gui_ask_shell",
@@ -17052,6 +17138,18 @@ async function openBrainModal(initialTab: "model" | "computer" | "mcp" | "gatewa
     gwPoolTestResults: {},
   };
   await setModal(targetModal);
+  void invoke<BrainWorkspaceSnapshot>("get_brain_workspace")
+    .then((ws) => {
+      if (modal !== targetModal) return;
+      targetModal.wsSnapshot = ws;
+      for (const f of ws.files) {
+        if (!targetModal.wsDirtyFiles[f.name]) {
+          targetModal.wsDrafts[f.name] = f.content;
+        }
+      }
+      rerenderPreservingScroll();
+    })
+    .catch(() => {});
   if (!isMobilePlatform(snapshot?.platform)) {
     try {
       const [perms, queueSt, mcpSt, gwSt] = await Promise.all([
@@ -28291,13 +28389,144 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   document.querySelectorAll<HTMLButtonElement>("[data-brain-tab]").forEach((btn) => {
     btn.addEventListener("click", () => {
       if (modal.kind !== "brain" || modal.saving) return;
-      const next = btn.dataset.brainTab as "model" | "computer" | "mcp" | "gateway" | undefined;
+      const next = btn.dataset.brainTab as "model" | "persona" | "computer" | "mcp" | "gateway" | undefined;
       if (next && modal.tab !== next) {
         modal.tab = next;
         modal.error = undefined;
         rerenderPreservingScroll();
       }
     });
+  });
+
+  document.querySelectorAll<HTMLButtonElement>("[data-brain-ws-file]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      if (modal.kind !== "brain" || modal.saving) return;
+      const fname = btn.dataset.brainWsFile?.trim();
+      if (fname && modal.wsActiveFile !== fname) {
+        modal.wsActiveFile = fname;
+        modal.wsNotice = undefined;
+        rerenderPreservingScroll();
+      }
+    });
+  });
+
+  document.querySelector<HTMLTextAreaElement>("#brain-ws-editor")?.addEventListener("input", (ev) => {
+    if (modal.kind !== "brain") return;
+    const fname = modal.wsActiveFile || "SOUL.md";
+    const val = (ev.currentTarget as HTMLTextAreaElement).value;
+    modal.wsDrafts[fname] = val;
+    const orig = modal.wsSnapshot?.files.find((f) => f.name === fname)?.content ?? "";
+    modal.wsDirtyFiles[fname] = val !== orig;
+    modal.wsNotice = undefined;
+  });
+
+  document.querySelector("#brain-ws-save-file-btn")?.addEventListener("click", async () => {
+    const cur = modal;
+    if (cur.kind !== "brain" || cur.saving || cur.wsSavingFile) return;
+    const fname = cur.wsActiveFile || "SOUL.md";
+    const content = cur.wsDrafts[fname] ?? "";
+    cur.wsSavingFile = true;
+    cur.wsNotice = undefined;
+    cur.error = undefined;
+    rerenderPreservingScroll();
+    try {
+      const ws = await invoke<BrainWorkspaceSnapshot>("save_brain_workspace_file", {
+        filename: fname,
+        content,
+      });
+      if (modal === cur) {
+        cur.wsSnapshot = ws;
+        cur.wsDrafts[fname] = ws.files.find((f) => f.name === fname)?.content ?? content;
+        cur.wsDirtyFiles[fname] = false;
+        cur.wsNotice = t("已保存 {0}（下次对话立即热加载生效）", fname);
+      }
+    } catch (err) {
+      if (modal === cur) cur.error = String(err);
+    } finally {
+      cur.wsSavingFile = false;
+      if (modal === cur) rerenderPreservingScroll();
+    }
+  });
+
+  document.querySelector("#brain-ws-import-md-btn")?.addEventListener("click", () => {
+    document.querySelector<HTMLInputElement>("#brain-ws-import-md-input")?.click();
+  });
+
+  document.querySelector<HTMLInputElement>("#brain-ws-import-md-input")?.addEventListener("change", (ev) => {
+    const cur = modal;
+    if (cur.kind !== "brain") return;
+    const input = ev.currentTarget as HTMLInputElement;
+    const file = input.files?.[0];
+    if (!file) return;
+    const fname = cur.wsActiveFile || "SOUL.md";
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (modal !== cur) return;
+      const text = typeof reader.result === "string" ? reader.result : "";
+      cur.wsDrafts[fname] = text;
+      cur.wsDirtyFiles[fname] = true;
+      cur.wsNotice = t("已从 {0} 载入内容，请点击保存生效", file.name);
+      rerenderPreservingScroll();
+    };
+    reader.readAsText(file, "utf-8");
+    input.value = "";
+  });
+
+  document.querySelector("#brain-ws-reset-file-btn")?.addEventListener("click", async () => {
+    const cur = modal;
+    if (cur.kind !== "brain" || cur.saving || cur.wsSavingFile) return;
+    const fname = cur.wsActiveFile || "SOUL.md";
+    cur.wsSavingFile = true;
+    cur.wsNotice = undefined;
+    cur.error = undefined;
+    rerenderPreservingScroll();
+    try {
+      const ws = await invoke<BrainWorkspaceSnapshot>("reset_brain_workspace_defaults", {
+        filename: fname,
+      });
+      if (modal === cur) {
+        cur.wsSnapshot = ws;
+        cur.wsDrafts[fname] = ws.files.find((f) => f.name === fname)?.content ?? "";
+        cur.wsDirtyFiles[fname] = false;
+        cur.wsNotice = t("已恢复 {0} 默认模板", fname);
+      }
+    } catch (err) {
+      if (modal === cur) cur.error = String(err);
+    } finally {
+      cur.wsSavingFile = false;
+      if (modal === cur) rerenderPreservingScroll();
+    }
+  });
+
+  document.querySelector("#brain-ws-open-dir-btn")?.addEventListener("click", async () => {
+    if (modal.kind !== "brain") return;
+    try {
+      await invoke<string>("open_brain_workspace_dir");
+    } catch (err) {
+      modal.error = String(err);
+      rerenderPreservingScroll();
+    }
+  });
+
+  document.querySelector("#brain-ws-refresh-btn")?.addEventListener("click", async () => {
+    const cur = modal;
+    if (cur.kind !== "brain" || cur.wsSavingFile) return;
+    try {
+      const ws = await invoke<BrainWorkspaceSnapshot>("get_brain_workspace");
+      if (modal === cur) {
+        cur.wsSnapshot = ws;
+        for (const f of ws.files) {
+          if (!cur.wsDirtyFiles[f.name]) cur.wsDrafts[f.name] = f.content;
+        }
+        cur.wsNotice = t("已刷新工作区与技能目录");
+        rerenderPreservingScroll();
+      }
+    } catch (err) {
+      if (modal === cur) {
+        cur.error = String(err);
+        rerenderPreservingScroll();
+      }
+    }
   });
 
   document.querySelectorAll<HTMLButtonElement>("[data-brain-preset-id]").forEach((btn) => {
@@ -28476,6 +28705,16 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     rerenderPreservingScroll();
     try {
       const isDesktop = !isMobilePlatform(state.platform);
+      for (const [fname, dirty] of Object.entries(cur.wsDirtyFiles)) {
+        if (dirty && typeof cur.wsDrafts[fname] === "string") {
+          const ws = await invoke<BrainWorkspaceSnapshot>("save_brain_workspace_file", {
+            filename: fname,
+            content: cur.wsDrafts[fname],
+          });
+          cur.wsSnapshot = ws;
+          cur.wsDirtyFiles[fname] = false;
+        }
+      }
       const targetBrainId =
         cur.localBrainIdDraft?.trim() || (isDesktop ? BUILTIN_BRAIN_AGENT_ID : MOBILE_BRAIN_AGENT_ID);
       if (hasModelInput) {

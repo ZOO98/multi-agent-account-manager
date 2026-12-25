@@ -30,8 +30,46 @@ pub fn should_enable_builtin_butler_tools(agent: &ExternalAgentRecord) -> bool {
   true
 }
 
+pub fn is_builtin_control_tool(name: &str) -> bool {
+  matches!(
+    name,
+    "diehao_list_accounts"
+      | "diehao_list_proxies"
+      | "diehao_test_proxy_pool"
+      | "diehao_check_accounts_proxy_health"
+      | "diehao_set_account_proxy"
+      | "diehao_list_groups"
+      | "diehao_get_group_messages"
+      | "diehao_stop_group"
+      | "diehao_reset_group_thread"
+      | "diehao_update_group_workflow"
+      | "diehao_list_notes"
+      | "diehao_upsert_note"
+      | "diehao_studio_list_projects"
+      | "diehao_studio_create_workflow"
+      | "diehao_studio_run_workflow"
+      | "diehao_studio_get_status"
+  )
+}
+
+pub fn is_readonly_builtin_control_tool(name: &str) -> bool {
+  matches!(
+    name,
+    "diehao_list_accounts"
+      | "diehao_list_proxies"
+      | "diehao_test_proxy_pool"
+      | "diehao_check_accounts_proxy_health"
+      | "diehao_list_groups"
+      | "diehao_get_group_messages"
+      | "diehao_list_notes"
+      | "diehao_studio_list_projects"
+      | "diehao_studio_get_status"
+  )
+}
+
 pub fn builtin_control_tool_schemas() -> Vec<Value> {
-  vec![
+  #[allow(unused_mut)]
+  let mut list = vec![
     tool_schema(
       "diehao_list_accounts",
       "查询叠号中已登录的 AI 账号列表、在线状态、剩余额度（严格脱敏，不含 Cookie 或密码）。",
@@ -176,7 +214,54 @@ pub fn builtin_control_tool_schemas() -> Vec<Value> {
         "required": ["title", "content"]
       }),
     ),
-  ]
+  ];
+  #[cfg(desktop)]
+  {
+    list.push(tool_schema(
+      "diehao_studio_list_projects",
+      "列出叠号创意工作台（Studio）的无限画布项目与能力池。",
+      json!({ "type": "object", "properties": {} }),
+    ));
+    list.push(tool_schema(
+      "diehao_studio_create_workflow",
+      "在叠号创意工作台（无限画布）自动创建多节点工作流并自动排版连线，可选自动运行。",
+      json!({
+        "type": "object",
+        "properties": {
+          "name": { "type": "string", "description": "工作流项目名称。" },
+          "nodes": { "type": "array", "items": { "type": "object" } },
+          "edges": { "type": "array", "items": { "type": "object" } },
+          "auto_run": { "type": "boolean" }
+        },
+        "required": ["nodes"]
+      }),
+    ));
+    list.push(tool_schema(
+      "diehao_studio_run_workflow",
+      "启动指定的叠号创意工作台画布项目运行。",
+      json!({
+        "type": "object",
+        "properties": {
+          "project_id": { "type": "string" },
+          "target_node_id": { "type": "string" },
+          "scope": { "type": "string" }
+        },
+        "required": ["project_id"]
+      }),
+    ));
+    list.push(tool_schema(
+      "diehao_studio_get_status",
+      "查询指定叠号创意工作台画布项目的节点状态与已完成产物路径。",
+      json!({
+        "type": "object",
+        "properties": {
+          "project_id": { "type": "string" }
+        },
+        "required": ["project_id"]
+      }),
+    ));
+  }
+  list
 }
 
 fn tool_schema(name: &str, description: &str, parameters: Value) -> Value {
@@ -566,6 +651,20 @@ pub async fn execute_builtin_control_tool(
       let latest = snap.notes.first().map(|n| json!({ "id": n.id, "title": n.title }));
       Ok(json!({ "ok": true, "note": latest }))
     }
+    #[cfg(desktop)]
+    "diehao_studio_list_projects"
+    | "diehao_studio_create_workflow"
+    | "diehao_studio_run_workflow"
+    | "diehao_studio_get_status" => {
+      crate::extensions::execute_studio_mcp_tool(app, mgr, tool_name, args).await
+    }
+    #[cfg(not(desktop))]
+    "diehao_studio_list_projects"
+    | "diehao_studio_create_workflow"
+    | "diehao_studio_run_workflow"
+    | "diehao_studio_get_status" => {
+      Err("创意工作台（Studio）工具仅支持桌面端运行".to_string())
+    }
     other => Err(format!("未知内置控制工具: {other}")),
   }
 }
@@ -762,14 +861,37 @@ async fn discover_http_mcp_tools(
   (schemas, bindings)
 }
 
+fn resolve_http_mcp_binding<'a>(
+  bindings: &'a HashMap<String, HttpMcpBinding>,
+  tool_name: &str,
+) -> Option<&'a HttpMcpBinding> {
+  if let Some(exact) = bindings.get(tool_name) {
+    return Some(exact);
+  }
+  let stripped = tool_name.rsplit("__").next().unwrap_or(tool_name);
+  let mut matched: Option<&'a HttpMcpBinding> = None;
+  for b in bindings.values() {
+    if b.remote_name == tool_name || b.remote_name == stripped {
+      if matched.is_some() {
+        return None;
+      }
+      matched = Some(b);
+    }
+  }
+  matched
+}
+
+#[allow(clippy::too_many_arguments)]
 pub async fn execute_openai_butler_tool_loop<F>(
   app: &AppHandle,
   mgr: &Arc<SessionManager>,
   agent: &ExternalAgentRecord,
   system_prompt: &str,
+  history_turns: &[(String, String)],
   user_prompt: &str,
   attachments: &[crate::protocol_client::DirectUploadAttachment],
   mcp_servers: &[McpServerConfig],
+  include_brain_workspace_tools: bool,
   mut on_progress: F,
 ) -> Result<String, String>
 where
@@ -785,6 +907,9 @@ where
     .map_err(|e| format!("初始化 API 客户端失败: {e}"))?;
 
   let mut tools = builtin_control_tool_schemas();
+  if include_brain_workspace_tools {
+    tools.extend(crate::brain_workspace::brain_workspace_tool_schemas());
+  }
   let (http_mcp_schemas, http_mcp_bindings) = discover_http_mcp_tools(mcp_servers).await;
   tools.extend(http_mcp_schemas);
 
@@ -794,9 +919,19 @@ where
   } else {
     format!("，另外已连接 {} 个远程 HTTP MCP 工具（前缀 `mcp__`）", http_mcp_bindings.len())
   };
+  let studio_note = if cfg!(desktop) {
+    "、`diehao_studio_list_projects`、`diehao_studio_create_workflow`、`diehao_studio_run_workflow`、`diehao_studio_get_status`"
+  } else {
+    ""
+  };
+  let ws_note = if include_brain_workspace_tools {
+    "以及内置大脑记忆/技能工具（`brain_workspace_read`、`brain_memory_update`、`brain_list_skills`、`brain_read_skill`）"
+  } else {
+    ""
+  };
   let tool_instruction = format!(
-    "当前运行平台：{os_label}。你已原生内置 12 个叠号控制面工具（`diehao_list_accounts`、`diehao_list_proxies`、`diehao_test_proxy_pool`、`diehao_check_accounts_proxy_health`、`diehao_set_account_proxy`、`diehao_list_groups`、`diehao_get_group_messages`、`diehao_stop_group`、`diehao_reset_group_thread`、`diehao_update_group_workflow`、`diehao_list_notes`、`diehao_upsert_note`）{extra_mcp_note}。\n\
-    当用户要求查询账号/额度、测代理池/切节点/换IP、急停或重置群聊、切换协作模式、整理读写笔记本时，**直接调用工具执行并回报实测结果**；普通问答或点名报数直接回复，不要无故调用工具。"
+    "当前运行平台：{os_label}。你已原生内置叠号控制面工具（`diehao_list_accounts`、`diehao_list_proxies`、`diehao_test_proxy_pool`、`diehao_check_accounts_proxy_health`、`diehao_set_account_proxy`、`diehao_list_groups`、`diehao_get_group_messages`、`diehao_stop_group`、`diehao_reset_group_thread`、`diehao_update_group_workflow`、`diehao_list_notes`、`diehao_upsert_note`{studio_note}）{ws_note}{extra_mcp_note}。\n\
+    当用户要求查询账号/额度、测代理池/切节点/换IP、急停或重置群聊、切换协作模式、整理读写笔记本、查创意工作台或维护长期记忆/技能时，**直接调用工具执行并回报实测结果**；普通问答或点名报数直接回复，不要无故调用工具。"
   );
   let full_sys = if system_prompt.trim().is_empty() {
     tool_instruction
@@ -804,10 +939,22 @@ where
     format!("{}\n\n{}", system_prompt.trim(), tool_instruction)
   };
 
-  let mut messages: Vec<Value> = vec![
-    json!({ "role": "system", "content": full_sys }),
-    json!({ "role": "user", "content": crate::group_transport::build_openai_user_content(user_prompt, attachments) }),
-  ];
+  let mut messages: Vec<Value> = vec![json!({ "role": "system", "content": full_sys })];
+  for (role, text) in history_turns {
+    if !text.trim().is_empty() && matches!(role.as_str(), "user" | "assistant") {
+      messages.push(json!({ "role": role, "content": text }));
+    }
+  }
+  messages.push(json!({
+    "role": "user",
+    "content": crate::group_transport::build_openai_user_content(user_prompt, attachments)
+  }));
+
+  let app_data_dir = mgr.app_data_dir().await;
+  let available_tool_names: Vec<String> = tools
+    .iter()
+    .filter_map(|t| t.get("function").and_then(|f| f.get("name")).and_then(|v| v.as_str()).map(ToString::to_string))
+    .collect();
 
   let mut last_sig: Option<String> = None;
   let mut repeat_cnt: u32 = 0;
@@ -856,9 +1003,10 @@ where
     if !status.is_success() {
       // Fallback to plain chat if upstream model endpoint rejects OpenAI `tools` parameter (e.g. HTTP 400)
       if step == 1 && status.as_u16() == 400 && raw_json.to_ascii_lowercase().contains("tool") {
-        return crate::group_transport::execute_openai_api_turn_with_attachments(
+        return crate::group_transport::execute_openai_api_turn_with_attachments_and_history(
           agent,
           system_prompt,
+          history_turns,
           user_prompt,
           attachments,
           on_progress,
@@ -908,7 +1056,7 @@ where
 
       on_progress(format!("正在执行工具 `{tool_name}`（第 {step}/{MAX_BUTLER_TOOL_STEPS} 步）…"));
 
-      let result_str = if let Some(binding) = http_mcp_bindings.get(&tool_name) {
+      let result_str = if let Some(binding) = resolve_http_mcp_binding(&http_mcp_bindings, &tool_name) {
         match http_mcp_rpc(
           &client,
           &binding.server,
@@ -922,11 +1070,21 @@ where
           Ok((_, val)) => serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string()),
           Err(err) => format!("ERROR: {err}"),
         }
-      } else {
+      } else if include_brain_workspace_tools && crate::brain_workspace::is_brain_workspace_tool(&tool_name) {
+        match crate::brain_workspace::execute_brain_workspace_tool(&app_data_dir, &tool_name, &args_val) {
+          Ok(val) => serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string()),
+          Err(err) => format!("ERROR: {err}"),
+        }
+      } else if is_builtin_control_tool(&tool_name) {
         match execute_builtin_control_tool(app, mgr, &tool_name, &args_val).await {
           Ok(val) => serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string()),
           Err(err) => format!("ERROR: {err}"),
         }
+      } else {
+        format!(
+          "ERROR: 未注册的工具 `{tool_name}`。请仅从以下已注册工具中选用：{}",
+          available_tool_names.join(", ")
+        )
       };
 
       messages.push(json!({
@@ -948,6 +1106,9 @@ mod tests {
   #[test]
   fn builtin_butler_tools_schema_count_and_model_gate() {
     let schemas = builtin_control_tool_schemas();
+    #[cfg(desktop)]
+    assert_eq!(schemas.len(), 16);
+    #[cfg(not(desktop))]
     assert_eq!(schemas.len(), 12);
     assert!(schemas.iter().any(|t| t["function"]["name"] == "diehao_set_account_proxy"));
     assert!(schemas.iter().any(|t| t["function"]["name"] == "diehao_update_group_workflow"));

@@ -32,30 +32,98 @@ const DEFAULT_BUTLER_SYSTEM_PROMPT: &str = "\
 3. 实测口径严明：严格区分实测 / 推算 / 未知，拿不到一律标未知，绝不编造；凭据与密码严禁明文写入笔记。";
 
 fn resolve_external_direct_system_prompt(
+  app_data_dir: &Path,
   ext: &ExternalAgentRecord,
   is_local_brain: bool,
   include_desktop_tools: bool,
   has_enabled_mcp: bool,
 ) -> String {
-  let base = ext
-    .system_prompt
-    .as_deref()
-    .map(str::trim)
-    .filter(|s| !s.is_empty())
-    .unwrap_or_else(|| {
-      if is_local_brain {
-        DEFAULT_BUTLER_SYSTEM_PROMPT
-      } else {
-        "你是运行在「叠号」多智能体工作台中的直连执行助手。请直接处理已授权任务并优先给出精炼结论与实测结果，避免冗余确认与模板客套。"
-      }
-    });
-  if include_desktop_tools {
-    format!("{base}\n\n[工具能力] 本轮已启用桌面控制与本地工具，收到明确指令请直接调用工具完成并回报实测结果。")
-  } else if has_enabled_mcp {
-    format!("{base}\n\n[工具能力] 本轮已接入外部 MCP 扩展工具，需要时直接调用并回报实测结果。")
+  let base_owned = if is_local_brain {
+    let ws_prompt = crate::brain_workspace::build_brain_workspace_system_prompt(
+      app_data_dir,
+      ext.system_prompt.as_deref(),
+    );
+    if ws_prompt.trim().is_empty() {
+      ext
+        .system_prompt
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_BUTLER_SYSTEM_PROMPT)
+        .to_string()
+    } else {
+      ws_prompt
+    }
   } else {
-    base.to_string()
+    ext
+      .system_prompt
+      .as_deref()
+      .map(str::trim)
+      .filter(|s| !s.is_empty())
+      .unwrap_or(
+        "你是运行在「叠号」多智能体工作台中的直连执行助手。请直接处理已授权任务并优先给出精炼结论与实测结果，避免冗余确认与模板客套。",
+      )
+      .to_string()
+  };
+  if include_desktop_tools {
+    format!("{base_owned}\n\n[工具能力] 本轮已启用桌面控制与本地工具，收到明确指令请直接调用工具完成并回报实测结果。")
+  } else if has_enabled_mcp {
+    format!("{base_owned}\n\n[工具能力] 本轮已接入外部 MCP 扩展工具，需要时直接调用并回报实测结果。")
+  } else {
+    base_owned
   }
+}
+
+fn build_openai_direct_history(
+  messages: &[GroupChatMessage],
+  exclude_assistant_msg_id: &str,
+) -> Vec<(String, String)> {
+  const MAX_TURNS: usize = 20;
+  const MAX_CHARS_PER_MSG: usize = 3_000;
+  const MAX_TOTAL_CHARS: usize = 24_000;
+
+  let cutoff = messages
+    .iter()
+    .position(|m| m.id == exclude_assistant_msg_id)
+    .unwrap_or(messages.len());
+  let prior = &messages[..cutoff];
+  // Drop the immediately preceding user message (it is sent as the current turn's user message).
+  let end = if prior.last().is_some_and(|m| m.role == "user") {
+    prior.len().saturating_sub(1)
+  } else {
+    prior.len()
+  };
+
+  let mut collected: Vec<(String, String)> = Vec::new();
+  let mut total_chars = 0usize;
+  for m in prior[..end].iter().rev() {
+    if m.status != GroupReplyStatus::Done {
+      continue;
+    }
+    let role = if m.role == "user" {
+      "user"
+    } else if m.role == "assistant" {
+      "assistant"
+    } else {
+      continue;
+    };
+    let trimmed = m.content.trim();
+    if trimmed.is_empty() {
+      continue;
+    }
+    let clipped: String = trimmed.chars().take(MAX_CHARS_PER_MSG).collect();
+    let len = clipped.chars().count();
+    if total_chars + len > MAX_TOTAL_CHARS && !collected.is_empty() {
+      break;
+    }
+    total_chars += len;
+    collected.push((role.to_string(), clipped));
+    if collected.len() >= MAX_TURNS {
+      break;
+    }
+  }
+  collected.reverse();
+  collected
 }
 
 fn local_brain_display_name() -> &'static str {
@@ -1691,7 +1759,13 @@ impl SessionManager {
       }
       let bound_thread = locked.store.cue_direct_chats[pos].thread_url.clone();
       let last_remote_event_id = locked.store.cue_direct_chats[pos].last_remote_event_id.clone();
-      let mut ctx_prompt = if key.provider_id.is_muse() || key.provider_id.is_external() {
+      let use_native_openai_history = external_agent
+        .as_ref()
+        .is_some_and(|e| e.kind == ExternalAgentKind::OpenaiApi)
+        && brain_targets.is_empty();
+      let mut ctx_prompt = if key.provider_id.is_muse()
+        || (key.provider_id.is_external() && !use_native_openai_history)
+      {
         let base_p = if content.is_empty() && !atts.is_empty() {
           "请查看并处理我上传的附件。"
         } else {
@@ -1705,6 +1779,12 @@ impl SessionManager {
               None
             }
           })
+      } else if key.provider_id.is_external() {
+        if content.is_empty() && !atts.is_empty() {
+          Some("请查看并处理我上传的附件。".to_string())
+        } else {
+          None
+        }
       } else if key.provider_id.is_cue() {
         active_cue_agent
           .as_ref()
@@ -1742,7 +1822,7 @@ impl SessionManager {
         });
         ctx_prompt = Some(format!("{note_prefix}\n\n{base_user}"));
       }
-      if !key.provider_id.is_external() {
+      if !key.provider_id.is_external() || crate::storage::is_local_brain_channel_key(&key) {
         if let Some(vault_prefix) = crate::vault_agent::build_vault_index_prompt(&locked.app_data_dir) {
           let base_user = ctx_prompt.take().unwrap_or_else(|| {
             if content.is_empty() && !atts.is_empty() {
@@ -1937,13 +2017,33 @@ impl SessionManager {
     prog_tx: tokio::sync::mpsc::UnboundedSender<String>,
   ) -> Result<String, String> {
     #[cfg_attr(not(desktop), allow(unused_variables))]
-    let (cu_settings, mcp_servers) = {
+    let (cu_settings, mcp_servers, app_data_dir, history_turns) = {
       let guard = mgr.inner.lock().await;
+      let hist = if ext.kind == ExternalAgentKind::OpenaiApi {
+        guard
+          .store
+          .cue_direct_chats
+          .iter()
+          .find(|c| {
+            c.provider_id.as_ref().unwrap_or(&ProviderId::cue()) == &channel_key.provider_id
+              && c.account_uuid == channel_key.uuid
+          })
+          .map(|c| build_openai_direct_history(&c.messages, assistant_msg_id))
+          .unwrap_or_default()
+      } else {
+        Vec::new()
+      };
       (
         guard.store.settings.computer_use.clone(),
         guard.store.settings.mcp_servers.clone(),
+        guard.app_data_dir.clone(),
+        hist,
       )
     };
+    let is_brain = crate::storage::is_local_brain_channel_key(channel_key)
+      || ext.id == crate::storage::BUILTIN_BRAIN_AGENT_ID
+      || ext.id == crate::storage::MOBILE_BRAIN_AGENT_ID;
+    let include_butler_tools = crate::butler_tools::should_enable_builtin_butler_tools(ext);
     match ext.kind {
       ExternalAgentKind::OpenaiApi => {
         #[cfg(desktop)]
@@ -1959,23 +2059,26 @@ impl SessionManager {
             let pid_ap = channel_key.provider_id.clone();
             let uuid_ap = channel_key.uuid.clone();
             let mid_ap = assistant_msg_id.to_string();
-            let is_brain = crate::storage::is_local_brain_channel_key(channel_key)
-              || ext.id == crate::storage::BUILTIN_BRAIN_AGENT_ID
-              || ext.id == crate::storage::MOBILE_BRAIN_AGENT_ID;
             let loop_sys = resolve_external_direct_system_prompt(
+              &app_data_dir,
               ext,
               is_brain,
               include_desktop_tools,
               has_enabled_mcp,
             );
             let loop_res = crate::group_transport::execute_openai_computer_use_loop(
+              app_handle,
+              mgr,
               ext,
               &loop_sys,
+              &history_turns,
               prompt_to_send,
               attachments,
               &cu_settings,
               &mcp_servers,
               include_desktop_tools,
+              include_butler_tools,
+              is_brain,
               move |step, max_steps, action, partial| {
                 let _ = tauri::Emitter::emit(
                   &app_prog_ev,
@@ -2038,28 +2141,28 @@ impl SessionManager {
         }
         #[cfg(not(desktop))]
         let _ = &cu_settings;
-        let is_brain = crate::storage::is_local_brain_channel_key(channel_key)
-          || ext.id == crate::storage::BUILTIN_BRAIN_AGENT_ID
-          || ext.id == crate::storage::MOBILE_BRAIN_AGENT_ID;
-        let direct_sys = resolve_external_direct_system_prompt(ext, is_brain, false, false);
-        if crate::butler_tools::should_enable_builtin_butler_tools(ext) {
+        let direct_sys = resolve_external_direct_system_prompt(&app_data_dir, ext, is_brain, false, false);
+        if include_butler_tools || is_brain {
           crate::butler_tools::execute_openai_butler_tool_loop(
             app_handle,
             mgr,
             ext,
             &direct_sys,
+            &history_turns,
             prompt_to_send,
             attachments,
             &mcp_servers,
+            is_brain,
             move |partial| {
               let _ = prog_tx.send(partial);
             },
           )
           .await
         } else {
-          crate::group_transport::execute_openai_api_turn_with_attachments(
+          crate::group_transport::execute_openai_api_turn_with_attachments_and_history(
             ext,
             &direct_sys,
+            &history_turns,
             prompt_to_send,
             attachments,
             move |partial| {
@@ -3620,7 +3723,13 @@ impl SessionManager {
       } else {
         None
       };
-      let mut ctx_prompt = if key.provider_id.is_muse() || key.provider_id.is_external() {
+      let retry_use_native_openai_history = external_agent
+        .as_ref()
+        .is_some_and(|e| e.kind == ExternalAgentKind::OpenaiApi)
+        && brain_targets.is_empty();
+      let mut ctx_prompt = if key.provider_id.is_muse()
+        || (key.provider_id.is_external() && !retry_use_native_openai_history)
+      {
         let base_p = if prompt.is_empty() && !retry_atts.is_empty() {
           "请查看并处理我上传的附件。"
         } else {
@@ -3634,6 +3743,12 @@ impl SessionManager {
               None
             }
           })
+      } else if key.provider_id.is_external() {
+        if prompt.is_empty() && !retry_atts.is_empty() {
+          Some("请查看并处理我上传的附件。".to_string())
+        } else {
+          None
+        }
       } else if key.provider_id.is_cue() {
         cue_role_prof
           .as_ref()

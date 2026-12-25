@@ -1,3 +1,5 @@
+> **Personal Use Notice**: This repository is ZOO98's personal build and working fork. **It may contain experimental features or work-in-progress test changes.** For the official upstream release, please see [ldjx7/multi-agent-account-manager](https://github.com/ldjx7/multi-agent-account-manager). Upstream code remains under [Apache-2.0](./LICENSE); ZOO98 additions are licensed under [MITNC-1.1](./LICENSE-MITNC).
+
 # Multi-Agent Account Manager (Diehao)
 
 [简体中文](README.md) | **English**
