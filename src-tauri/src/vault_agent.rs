@@ -384,26 +384,28 @@ pub fn scrub_secrets(text: &str, vault: &VaultStore, extra: &[String]) -> String
 
 pub fn build_vault_index_prompt(app_data_dir: &Path) -> Option<String> {
   let dir = resolve_vault_dir(app_data_dir);
+  if !dir.join("vault.enc.json").exists() {
+    return None;
+  }
   let Ok(vault) = load_vault(&dir) else {
     return None;
   };
-  let mut lines = Vec::new();
   if vault.entries.is_empty() {
-    lines.push("（当前本地加密密钥库为空；如需自动保存新密钥，可直接使用下方 save 协议）".to_string());
-  } else {
-    for (alias, entry) in vault.entries.iter().take(40) {
-      let fields: Vec<&str> = entry.fields.keys().take(6).map(String::as_str).collect();
-      let field_desc = if fields.is_empty() {
-        "secret".to_string()
-      } else {
-        fields.join(", ")
-      };
-      lines.push(format!(
-        "- `sec:{alias}` | 服务: {} | 字段: `{field_desc}` | 掩码: {}",
-        if entry.domain.is_empty() { "-" } else { &entry.domain },
-        if entry.secret.is_empty() { "字段型".to_string() } else { mask_secret(&entry.secret) }
-      ));
-    }
+    return None;
+  }
+  let mut lines = Vec::new();
+  for (alias, entry) in vault.entries.iter().take(40) {
+    let fields: Vec<&str> = entry.fields.keys().take(6).map(String::as_str).collect();
+    let field_desc = if fields.is_empty() {
+      "secret".to_string()
+    } else {
+      fields.join(", ")
+    };
+    lines.push(format!(
+      "- `sec:{alias}` | 服务: {} | 字段: `{field_desc}` | 掩码: {}",
+      if entry.domain.is_empty() { "-" } else { &entry.domain },
+      if entry.secret.is_empty() { "字段型".to_string() } else { mask_secret(&entry.secret) }
+    ));
   }
 
   Some(format!(
