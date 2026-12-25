@@ -259,7 +259,7 @@ pub fn build_desktop_control_prompt_with_hosts(
 - desktop_open: {{\"target\":\"应用名、文件路径或 https:// 链接\"}}\n\
 - desktop_file: {{\"action\":\"list|read|write\",\"path\":\"~/Desktop\",\"content\":\"...\"}}\n\
 - desktop_send_file: {{\"path\":\"/abs/file.zip\",\"name\":\"可选显示名\"}} — 将目标电脑上的本地文件/图片直接回传到当前聊天（远程时自动加密同步至手机）\n\
-- desktop_shell: {{\"command\":\"...\",\"workdir\":\"...\",\"timeout_secs\":30}}\n\
+- desktop_shell: {{\"command\":\"...\",\"workdir\":\"...\",\"timeout_secs\":30}}（Windows 上已直接运行 UTF-8 PowerShell，直接写 PowerShell 命令即可，切勿再外包一层 powershell -Command）\n\
 - desktop_browser: {{\"action\":\"fetch|search\",\"url\":\"https://...\",\"query\":\"...\",\"render_js\":false}} — 后台检索网页或抓取页面正文，不抢占用户前台浏览器焦点（查网页优先使用此工具）"
   )
 }
@@ -1147,7 +1147,7 @@ pub fn desktop_tool_schemas() -> Vec<Value> {
       "type": "function",
       "function": {
         "name": "desktop_shell",
-        "description": "Execute a local shell command with timeout and output capture.",
+        "description": "Execute a local shell command with timeout and output capture. On Windows, commands already run inside a UTF-8 PowerShell session — pass the PowerShell command directly without wrapping another `powershell -Command`.",
         "parameters": {
           "type": "object",
           "properties": {
@@ -2637,6 +2637,169 @@ $title = if ($win) {{ [string]$win.Current.Name }} else {{ '' }}
     }
   }
 
+  #[cfg(any(windows, test))]
+  pub(super) fn unwrap_redundant_powershell_wrapper(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let mut rest_idx = None;
+    for prefix in ["powershell.exe", "powershell", "pwsh.exe", "pwsh"] {
+      if lower.starts_with(prefix) {
+        let after = &trimmed[prefix.len()..];
+        if after.starts_with(char::is_whitespace) {
+          rest_idx = Some(prefix.len());
+          break;
+        }
+      }
+    }
+    let Some(mut idx) = rest_idx else {
+      return trimmed.to_string();
+    };
+    let bytes = trimmed.as_bytes();
+    let skip_ws = |pos: usize| -> usize {
+      let mut p = pos;
+      while p < bytes.len() && bytes[p].is_ascii_whitespace() {
+        p += 1;
+      }
+      p
+    };
+    let read_token = |pos: usize| -> (String, usize) {
+      let mut p = pos;
+      while p < bytes.len() && !bytes[p].is_ascii_whitespace() {
+        p += 1;
+      }
+      (trimmed[pos..p].to_string(), p)
+    };
+    loop {
+      idx = skip_ws(idx);
+      if idx >= bytes.len() {
+        return trimmed.to_string();
+      }
+      let (tok, next_idx) = read_token(idx);
+      let tok_low = tok.to_ascii_lowercase();
+      match tok_low.as_str() {
+        "-noprofile" | "-nop" | "-noninteractive" | "-noni" | "-nologo" | "-nol" | "-sta"
+        | "-mta" => {
+          idx = next_idx;
+        }
+        "-executionpolicy" | "-ep" | "-windowstyle" | "-w" => {
+          let val_start = skip_ws(next_idx);
+          let (_, after_val) = read_token(val_start);
+          idx = after_val;
+        }
+        "-command" | "-c" => {
+          let cmd_start = skip_ws(next_idx);
+          let inner = trimmed[cmd_start..].trim();
+          if inner.is_empty() {
+            return trimmed.to_string();
+          }
+          if inner.len() >= 2 && inner.starts_with('"') && inner.ends_with('"') {
+            // Verify there are no trailing chained commands outside the outer quotes
+            let body = &inner[1..inner.len() - 1];
+            let mut has_unescaped_quote = false;
+            let mut prev_bs = false;
+            for ch in body.chars() {
+              if ch == '"' && !prev_bs {
+                has_unescaped_quote = true;
+                break;
+              }
+              prev_bs = ch == '\\' && !prev_bs;
+            }
+            if !has_unescaped_quote {
+              return body.replace("\\\"", "\"").replace("`$", "$");
+            }
+            return trimmed.to_string();
+          }
+          if inner.len() >= 2 && inner.starts_with('\'') && inner.ends_with('\'') {
+            let body = &inner[1..inner.len() - 1];
+            if !body.contains('\'') || !body.replace("''", "").contains('\'') {
+              return body.replace("''", "'");
+            }
+            return trimmed.to_string();
+          }
+          return inner.to_string();
+        }
+        _ => return trimmed.to_string(),
+      }
+    }
+  }
+
+  #[cfg(any(windows, test))]
+  pub(super) fn build_powershell_utf8_script(command: &str) -> String {
+    let inner = unwrap_redundant_powershell_wrapper(command);
+    format!(
+      "$ProgressPreference = 'SilentlyContinue'; \
+       $OutputEncoding = [System.Text.UTF8Encoding]::new($false); \
+       [Console]::InputEncoding = [System.Text.UTF8Encoding]::new($false); \
+       [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); \
+       {inner}"
+    )
+  }
+
+  #[cfg(windows)]
+  fn decode_windows_ansi(bytes: &[u8]) -> Option<String> {
+    if bytes.is_empty() {
+      return Some(String::new());
+    }
+    extern "system" {
+      fn MultiByteToWideChar(
+        code_page: u32,
+        dw_flags: u32,
+        lp_multi_byte_str: *const u8,
+        cb_multi_byte: i32,
+        lp_wide_char_str: *mut u16,
+        cch_wide_char: i32,
+      ) -> i32;
+    }
+    const CP_ACP: u32 = 0;
+    let src_len = i32::try_from(bytes.len()).ok()?;
+    let needed = unsafe {
+      MultiByteToWideChar(CP_ACP, 0, bytes.as_ptr(), src_len, std::ptr::null_mut(), 0)
+    };
+    if needed <= 0 {
+      return None;
+    }
+    let mut wide = vec![0u16; needed as usize];
+    let written = unsafe {
+      MultiByteToWideChar(
+        CP_ACP,
+        0,
+        bytes.as_ptr(),
+        src_len,
+        wide.as_mut_ptr(),
+        needed,
+      )
+    };
+    if written <= 0 {
+      return None;
+    }
+    wide.truncate(written as usize);
+    Some(String::from_utf16_lossy(&wide))
+  }
+
+  fn decode_shell_output(bytes: &[u8]) -> String {
+    if let Ok(s) = std::str::from_utf8(bytes) {
+      return s.to_string();
+    }
+    #[cfg(windows)]
+    {
+      let mut out = String::with_capacity(bytes.len());
+      for line in bytes.split_inclusive(|&b| b == b'\n') {
+        if let Ok(s) = std::str::from_utf8(line) {
+          out.push_str(s);
+        } else if let Some(decoded) = decode_windows_ansi(line) {
+          out.push_str(&decoded);
+        } else {
+          out.push_str(&String::from_utf8_lossy(line));
+        }
+      }
+      return out;
+    }
+    #[cfg(not(windows))]
+    {
+      String::from_utf8_lossy(bytes).into_owned()
+    }
+  }
+
   fn execute_shell_blocking(args: &Value) -> Result<DesktopToolOutput, String> {
     use std::io::Read;
 
@@ -2660,8 +2823,11 @@ $title = if ($win) {{ [string]$win.Current.Name }} else {{ '' }}
     #[cfg(windows)]
     let mut cmd = {
       use std::os::windows::process::CommandExt;
+      let script = build_powershell_utf8_script(command);
       let mut c = std::process::Command::new("powershell");
-      c.args(["-NoProfile", "-Command", command]);
+      c.args(["-NoProfile", "-NonInteractive", "-Command", &script]);
+      c.env("PYTHONUTF8", "1");
+      c.env("PYTHONIOENCODING", "utf-8");
       c.creation_flags(0x08000000);
       c
     };
@@ -2716,8 +2882,8 @@ $title = if ($win) {{ [string]$win.Current.Name }} else {{ '' }}
 
     let stdout_bytes = stdout_thread.join().unwrap_or_default();
     let stderr_bytes = stderr_thread.join().unwrap_or_default();
-    let stdout_str = String::from_utf8_lossy(&stdout_bytes);
-    let stderr_str = String::from_utf8_lossy(&stderr_bytes);
+    let stdout_str = decode_shell_output(&stdout_bytes);
+    let stderr_str = decode_shell_output(&stderr_bytes);
     let mut combined = format!(
       "exit_code={}\n{}{}",
       status.code().unwrap_or(-1),
@@ -3552,5 +3718,23 @@ mod tests {
       assert!(!st.busy);
       assert_eq!(st.waiting_count, 0);
     }
+  }
+
+  #[cfg(desktop)]
+  #[test]
+  fn unwrap_redundant_powershell_wrapper_preserves_dollar_underscore() {
+    let wrapped = r#"powershell -NoProfile -Command "Get-Process | Where-Object {$_.ProcessName -match 'dsh|node|python'}""#;
+    assert_eq!(
+      desktop_impl::unwrap_redundant_powershell_wrapper(wrapped),
+      "Get-Process | Where-Object {$_.ProcessName -match 'dsh|node|python'}"
+    );
+    let plain = "Get-Process | Where-Object {$_.ProcessName -match 'node'}";
+    assert_eq!(
+      desktop_impl::unwrap_redundant_powershell_wrapper(plain),
+      plain
+    );
+    let script = desktop_impl::build_powershell_utf8_script(wrapped);
+    assert!(script.contains("$_.ProcessName"));
+    assert!(script.contains("UTF8Encoding"));
   }
 }

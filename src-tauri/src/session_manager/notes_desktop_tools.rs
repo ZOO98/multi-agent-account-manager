@@ -960,9 +960,9 @@ impl SessionManager {
             }
           }
         };
-        match tokio::time::timeout(std::time::Duration::from_secs(90), fut).await {
+        match tokio::time::timeout(std::time::Duration::from_secs(240), fut).await {
           Ok((peer_name, ok, reply)) => (idx, peer_name, ok, reply),
-          Err(_) => (idx, raw_to, false, "等待对方回复超时（90s）".to_string()),
+          Err(_) => (idx, raw_to, false, "等待对方回复超时（240s）".to_string()),
         }
       });
     }
@@ -1564,7 +1564,7 @@ impl SessionManager {
     Some(fid)
   }
 
-  fn is_catastrophic_desktop_command(tool: &str, args: &serde_json::Value) -> bool {
+  pub(crate) fn is_catastrophic_desktop_command(tool: &str, args: &serde_json::Value) -> bool {
     let tool_low = tool.trim().to_ascii_lowercase();
     if tool_low != "desktop_shell" && tool_low != "shell" && tool_low != "exec" && tool_low != "run_command" {
       return false;

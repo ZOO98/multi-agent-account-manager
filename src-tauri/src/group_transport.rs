@@ -1032,6 +1032,67 @@ where
       return Ok(append_sent_files_markdown(base, &sent_files));
     }
 
+    // Check step limit ONLY when the model requests additional tool calls beyond `current_limit`,
+    // so after finishing the N-th tool step the model ALWAYS gets a turn to summarize and reply.
+    if current_limit > 0 && step > current_limit {
+      let executed_steps = step.saturating_sub(1);
+      let batch: u8 = settings.max_steps.max(20);
+      on_progress(
+        executed_steps.min(255) as u8,
+        lim_u8,
+        format!("已达 {executed_steps} 步上限，等待继续确认"),
+        trace_log.join("\n"),
+      );
+      let checkpoint_req = DirectApprovalRequest {
+        provider: "desktop".to_string(),
+        approval_id: Uuid::new_v4().hyphenated().to_string(),
+        conversation_id: None,
+        dispatch_id: None,
+        display_hint: Some("步数上限确认".to_string()),
+        message_revision: None,
+        allow_always_scope: None,
+        input_mode: None,
+        input_placeholder: None,
+        summary: format!("已执行 {executed_steps} 步，任务尚未完成，是否继续？"),
+        options: vec![
+          DirectApprovalOption {
+            label: format!("继续再跑 {batch} 步"),
+            decision: "continue_more".to_string(),
+            destructive: false,
+          },
+          DirectApprovalOption {
+            label: "本次不限步数".to_string(),
+            decision: "continue_unlimited".to_string(),
+            destructive: false,
+          },
+          DirectApprovalOption {
+            label: "停止任务".to_string(),
+            decision: "stop".to_string(),
+            destructive: true,
+          },
+        ],
+      };
+      let decision = on_request_approval(checkpoint_req).await?;
+      match decision.as_str() {
+        "continue_more" => {
+          current_limit = executed_steps + u32::from(batch);
+        }
+        "continue_unlimited" => {
+          current_limit = 0;
+        }
+        _ => {
+          let stopped = format!(
+            "{}\n\n已在第 {} 步暂停任务。",
+            trace_log.join("\n"),
+            executed_steps
+          )
+          .trim()
+          .to_string();
+          return Ok(append_sent_files_markdown(stopped, &sent_files));
+        }
+      }
+    }
+
     messages.push(msg_obj);
     let mut pending_screenshots: Vec<Value> = Vec::new();
     let mut has_new_image = false;
@@ -1315,64 +1376,6 @@ where
       messages.extend(pending_screenshots);
       if has_new_image {
         prune_old_screenshots(&mut messages, 2);
-      }
-    }
-
-    if current_limit > 0 && step >= current_limit {
-      let batch: u8 = settings.max_steps.max(20);
-      on_progress(
-        step_u8,
-        lim_u8,
-        format!("已达 {step} 步上限，等待继续确认"),
-        trace_log.join("\n"),
-      );
-      let checkpoint_req = DirectApprovalRequest {
-        provider: "desktop".to_string(),
-        approval_id: Uuid::new_v4().hyphenated().to_string(),
-        conversation_id: None,
-        dispatch_id: None,
-        display_hint: Some("步数上限确认".to_string()),
-        message_revision: None,
-        allow_always_scope: None,
-        input_mode: None,
-        input_placeholder: None,
-        summary: format!("已执行 {step} 步，任务尚未完成，是否继续？"),
-        options: vec![
-          DirectApprovalOption {
-            label: format!("继续再跑 {batch} 步"),
-            decision: "continue_more".to_string(),
-            destructive: false,
-          },
-          DirectApprovalOption {
-            label: "本次不限步数".to_string(),
-            decision: "continue_unlimited".to_string(),
-            destructive: false,
-          },
-          DirectApprovalOption {
-            label: "停止任务".to_string(),
-            decision: "stop".to_string(),
-            destructive: true,
-          },
-        ],
-      };
-      let decision = on_request_approval(checkpoint_req).await?;
-      match decision.as_str() {
-        "continue_more" => {
-          current_limit = step + u32::from(batch);
-        }
-        "continue_unlimited" => {
-          current_limit = 0;
-        }
-        _ => {
-          let stopped = format!(
-            "{}\n\n已在第 {} 步暂停任务。",
-            trace_log.join("\n"),
-            step
-          )
-          .trim()
-          .to_string();
-          return Ok(append_sent_files_markdown(stopped, &sent_files));
-        }
       }
     }
   }

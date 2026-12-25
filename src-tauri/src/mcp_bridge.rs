@@ -2818,6 +2818,8 @@ async fn handle_local_mcp_http(
         }
       } else {
         let cu_settings = mgr.get_computer_use_settings().await;
+        let global_auto = mgr.auto_approve.load(Ordering::SeqCst)
+          && !SessionManager::is_catastrophic_desktop_command(tool_name, &tool_args);
         if !cu_settings.enabled {
           json!({
             "jsonrpc": "2.0",
@@ -2827,11 +2829,15 @@ async fn handle_local_mcp_http(
               "isError": true
             }
           })
-        } else if let Some(policy_err) = match (classify_tool_risk(tool_name, &tool_args), cu_settings.approval_mode) {
-          (DesktopToolRisk::ReadOnly, _) => None,
-          (_, ComputerUseApprovalMode::AlwaysAsk) => Some("本地 MCP 通道处于「每次询问」安全模式，仅允许只读工具，请在叠号设置中调整权限策略后再调用。"),
-          (DesktopToolRisk::HighRisk, ComputerUseApprovalMode::AutoGuiAskShell) => Some("本地 MCP 通道当前仅允许只读与常规桌面操作，高危操作（Shell/写文件）需要开启「完全自动」模式。"),
-          _ => None,
+        } else if let Some(policy_err) = if global_auto {
+          None
+        } else {
+          match (classify_tool_risk(tool_name, &tool_args), cu_settings.approval_mode) {
+            (DesktopToolRisk::ReadOnly, _) => None,
+            (_, ComputerUseApprovalMode::AlwaysAsk) => Some("本地 MCP 通道处于「每次询问」安全模式，仅允许只读工具，请在叠号设置中调整权限策略后再调用。"),
+            (DesktopToolRisk::HighRisk, ComputerUseApprovalMode::AutoGuiAskShell) => Some("本地 MCP 通道当前仅允许只读与常规桌面操作，高危操作（Shell/写文件）需要开启「完全自动」模式。"),
+            _ => None,
+          }
         } {
           json!({
             "jsonrpc": "2.0",
