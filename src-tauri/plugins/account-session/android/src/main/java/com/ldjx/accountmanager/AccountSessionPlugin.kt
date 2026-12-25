@@ -38,11 +38,17 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.RandomAccessFile
 import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
 import java.util.Locale
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.concurrent.thread
 
 internal object AccountSessionLanguage {
@@ -901,7 +907,6 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
     fun downloadAndInstallApk(invoke: Invoke) {
         val args = invoke.parseArgs(DownloadApkArgs::class.java)
         thread(name = "maam-update-apk") {
-            var conn: HttpURLConnection? = null
             val rawName = args.filename.substringAfterLast('/').substringAfterLast('\\').trim()
             val safeName = rawName
                 .replace(Regex("""[^A-Za-z0-9._-]"""), "_")
@@ -925,60 +930,64 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
                         downloaded = 0L,
                         total = null,
                         percent = 0,
-                        message = AccountSessionLanguage.text("正在连接下载服务器...", "Connecting to download server…"),
+                        message = AccountSessionLanguage.text("正在测速选择最快下载源...", "Selecting fastest download source…"),
                     )
-                    conn = openHttpConnection(args.url, args.userAgent, null, 60_000)
-                    val status = conn.responseCode
-                    if (status !in 200..299) {
-                        throw IllegalStateException(AccountSessionLanguage.text("下载更新包失败（HTTP $status）", "Failed to download update (HTTP $status)"))
-                    }
-                    val totalBytes = conn.contentLengthLong.takeIf { it > 0L }
-                    val digest = MessageDigest.getInstance("SHA-256")
+                    val candidates = buildUpdateCandidateUrls(args.url, expectedSha != null)
+                    val probe = probeFastestUpdateSource(candidates, args.userAgent)
                     var downloaded = 0L
-                    var lastEmitTime = 0L
-                    var lastEmitPercent = -1
+                    var totalBytes = probe.totalBytes
+                    var verified = false
 
-                    if (partFile.exists()) {
-                        partFile.delete()
-                    }
-                    conn.inputStream.use { input ->
-                        FileOutputStream(partFile).use { output ->
-                            val buf = ByteArray(16 * 1024)
-                            while (true) {
-                                val n = input.read(buf)
-                                if (n <= 0) break
-                                output.write(buf, 0, n)
-                                digest.update(buf, 0, n)
-                                downloaded += n
-                                val pct = totalBytes?.let { ((downloaded * 100L) / it).toInt().coerceIn(0, 100) }
-                                val now = System.currentTimeMillis()
-                                if (now - lastEmitTime >= 150L || (pct != null && pct != lastEmitPercent)) {
-                                    lastEmitTime = now
-                                    if (pct != null) lastEmitPercent = pct
-                                    AccountSessionCoordinator.emitUpdateProgress(
-                                        stage = "downloading",
-                                        downloaded = downloaded,
-                                        total = totalBytes,
-                                        percent = pct,
-                                        message = AccountSessionLanguage.text("正在下载安装包...", "Downloading installer…"),
-                                    )
-                                }
-                            }
-                            output.fd.sync()
+                    try {
+                        downloaded = downloadUpdateFromProbe(probe, args.userAgent, partFile)
+                        if (totalBytes == null && downloaded > 0L) totalBytes = downloaded
+                        AccountSessionCoordinator.emitUpdateProgress(
+                            stage = "verifying",
+                            downloaded = downloaded,
+                            total = totalBytes,
+                            percent = 100,
+                            message = AccountSessionLanguage.text("正在校验安装包完整性...", "Verifying installer integrity…"),
+                        )
+                        val actualSha = computeSha256Hex(partFile)
+                        if (expectedSha != null && actualSha != expectedSha) {
+                            partFile.delete()
+                            throw IllegalStateException(AccountSessionLanguage.text("安装包 SHA-256 校验失败，请重试", "Installer SHA-256 verification failed. Please retry."))
                         }
+                        verified = true
+                    } catch (primaryErr: Throwable) {
+                        if (partFile.exists()) {
+                            partFile.delete()
+                        }
+                        if (probe.url == args.url) {
+                            throw primaryErr
+                        }
+                        AccountSessionCoordinator.emitUpdateProgress(
+                            stage = "downloading",
+                            downloaded = 0L,
+                            total = null,
+                            percent = 0,
+                            message = AccountSessionLanguage.text("加速源异常，正在切换 GitHub 官方源重试...", "Mirror failed, falling back to GitHub…"),
+                        )
+                        val fallbackProbe = probeFastestUpdateSource(listOf(args.url), args.userAgent)
+                        downloaded = downloadUpdateFromProbe(fallbackProbe, args.userAgent, partFile)
+                        totalBytes = fallbackProbe.totalBytes ?: downloaded.takeIf { it > 0L }
+                        AccountSessionCoordinator.emitUpdateProgress(
+                            stage = "verifying",
+                            downloaded = downloaded,
+                            total = totalBytes,
+                            percent = 100,
+                            message = AccountSessionLanguage.text("正在校验安装包完整性...", "Verifying installer integrity…"),
+                        )
+                        val actualSha = computeSha256Hex(partFile)
+                        if (expectedSha != null && actualSha != expectedSha) {
+                            partFile.delete()
+                            throw IllegalStateException(AccountSessionLanguage.text("安装包 SHA-256 校验失败，请重试", "Installer SHA-256 verification failed. Please retry."))
+                        }
+                        verified = true
                     }
 
-                    AccountSessionCoordinator.emitUpdateProgress(
-                        stage = "verifying",
-                        downloaded = downloaded,
-                        total = totalBytes,
-                        percent = 100,
-                        message = AccountSessionLanguage.text("正在校验安装包完整性...", "Verifying installer integrity…"),
-                    )
-                    val actualSha = digest.digest().joinToString("") { "%02x".format(it) }
-                    if (expectedSha != null && actualSha != expectedSha) {
-                        partFile.delete()
-                        throw IllegalStateException(AccountSessionLanguage.text("安装包 SHA-256 校验失败，请重试", "Installer SHA-256 verification failed. Please retry."))
+                    if (!verified) {
+                        throw IllegalStateException(AccountSessionLanguage.text("下载更新包失败", "Failed to download update"))
                     }
 
                     if (targetFile.exists()) {
@@ -1071,9 +1080,268 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
                 val err = t.message ?: AccountSessionLanguage.text("下载更新包失败", "Failed to download update")
                 AccountSessionCoordinator.emitUpdateProgress("error", 0L, null, null, err)
                 invoke.reject(err)
-            } finally {
-                conn?.disconnect()
             }
+        }
+    }
+
+    private data class UpdateSourceProbe(
+        val url: String,
+        val supportsRange: Boolean,
+        val totalBytes: Long?,
+        val label: String,
+    )
+
+    private fun buildUpdateCandidateUrls(originalUrl: String, hasSha256: Boolean): List<String> {
+        val list = mutableListOf(originalUrl)
+        if (hasSha256 && originalUrl.startsWith("https://github.com/", ignoreCase = true)) {
+            list.add("https://hk.gh-proxy.com/$originalUrl")
+            list.add("https://edgeone.gh-proxy.com/$originalUrl")
+            list.add("https://gh-proxy.org/$originalUrl")
+            list.add("https://gh-proxy.com/$originalUrl")
+        }
+        return list
+    }
+
+    private fun sourceLabelForUrl(url: String): String {
+        val host = try { URL(url).host.lowercase(Locale.ROOT) } catch (_: Throwable) { "" }
+        return when {
+            host == "github.com" || host.endsWith(".githubusercontent.com") -> "GitHub"
+            host.isNotEmpty() -> host
+            else -> "Mirror"
+        }
+    }
+
+    private fun parseContentRangeTotal(header: String?): Long? {
+        if (header.isNullOrBlank()) return null
+        val slash = header.lastIndexOf('/')
+        if (slash < 0 || slash + 1 >= header.length) return null
+        return header.substring(slash + 1).trim().toLongOrNull()?.takeIf { it > 0L }
+    }
+
+    private fun formatSpeed(bytes: Long, elapsedMs: Long): String {
+        val secs = (elapsedMs.coerceAtLeast(100L)) / 1000.0
+        val bps = bytes / secs
+        return when {
+            bps >= 1024.0 * 1024.0 -> String.format(Locale.US, "%.1f MB/s", bps / (1024.0 * 1024.0))
+            bps >= 1024.0 -> String.format(Locale.US, "%.0f KB/s", bps / 1024.0)
+            else -> "${bps.toLong()} B/s"
+        }
+    }
+
+    private fun probeFastestUpdateSource(candidates: List<String>, userAgent: String): UpdateSourceProbe {
+        val winner = AtomicReference<UpdateSourceProbe?>(null)
+        val latch = CountDownLatch(1)
+        val remaining = AtomicInteger(candidates.size)
+        val probeBytes = 256 * 1024
+
+        for (cand in candidates) {
+            thread(name = "maam-upd-probe", isDaemon = true) {
+                var c: HttpURLConnection? = null
+                try {
+                    c = openHttpConnection(cand, userAgent, null, 7_000, "bytes=0-${probeBytes - 1}")
+                    val code = c.responseCode
+                    if (code == HttpURLConnection.HTTP_PARTIAL || code == HttpURLConnection.HTTP_OK) {
+                        val supportsRange = code == HttpURLConnection.HTTP_PARTIAL
+                        val total = if (supportsRange) {
+                            parseContentRangeTotal(c.getHeaderField("Content-Range"))
+                        } else {
+                            c.contentLengthLong.takeIf { it > 0L }
+                        }
+                        var readTotal = 0
+                        val buf = ByteArray(32 * 1024)
+                        c.inputStream.use { inp ->
+                            while (readTotal < probeBytes && winner.get() == null) {
+                                val n = inp.read(buf)
+                                if (n <= 0) break
+                                readTotal += n
+                            }
+                        }
+                        if (readTotal >= 32 * 1024 || (total != null && readTotal.toLong() >= total)) {
+                            val result = UpdateSourceProbe(cand, supportsRange, total, sourceLabelForUrl(cand))
+                            if (winner.compareAndSet(null, result)) {
+                                latch.countDown()
+                            }
+                        }
+                    }
+                } catch (_: Throwable) {
+                } finally {
+                    try { c?.disconnect() } catch (_: Throwable) {}
+                    if (remaining.decrementAndGet() == 0) {
+                        latch.countDown()
+                    }
+                }
+            }
+        }
+        try {
+            latch.await(9, TimeUnit.SECONDS)
+        } catch (_: InterruptedException) {
+        }
+        return winner.get() ?: UpdateSourceProbe(candidates.first(), false, null, sourceLabelForUrl(candidates.first()))
+    }
+
+    private fun downloadUpdateFromProbe(
+        probe: UpdateSourceProbe,
+        userAgent: String,
+        partFile: File,
+    ): Long {
+        if (partFile.exists()) {
+            partFile.delete()
+        }
+        val totalBytes = probe.totalBytes
+        if (probe.supportsRange && totalBytes != null && totalBytes >= 4L * 1024L * 1024L) {
+            return downloadParallelRangeToFile(probe.url, userAgent, totalBytes, partFile, probe.label)
+        }
+        return downloadSingleStreamToFile(probe.url, userAgent, partFile, probe.label)
+    }
+
+    private fun downloadParallelRangeToFile(
+        url: String,
+        userAgent: String,
+        totalBytes: Long,
+        partFile: File,
+        label: String,
+    ): Long {
+        val workers = 4
+        RandomAccessFile(partFile, "rw").use { it.setLength(totalBytes) }
+
+        val chunkSize = (totalBytes + workers - 1) / workers
+        val downloaded = AtomicLong(0L)
+        val cancelled = AtomicBoolean(false)
+        val firstError = AtomicReference<Throwable?>(null)
+        val startMs = System.currentTimeMillis()
+        val lastEmitMs = AtomicLong(0L)
+        val threads = mutableListOf<Thread>()
+
+        for (idx in 0 until workers) {
+            val rangeStart = idx * chunkSize
+            if (rangeStart >= totalBytes) break
+            val rangeEnd = minOf(totalBytes - 1, rangeStart + chunkSize - 1)
+            val t = thread(name = "maam-upd-part-$idx") {
+                var currentPos = rangeStart
+                var attempt = 0
+                while (currentPos <= rangeEnd && !cancelled.get()) {
+                    var c: HttpURLConnection? = null
+                    try {
+                        c = openHttpConnection(url, userAgent, null, 30_000, "bytes=$currentPos-$rangeEnd")
+                        val code = c.responseCode
+                        if (code != HttpURLConnection.HTTP_PARTIAL) {
+                            throw IllegalStateException("Range HTTP $code")
+                        }
+                        RandomAccessFile(partFile, "rw").use { raf ->
+                            raf.seek(currentPos)
+                            c.inputStream.use { inp ->
+                                val buf = ByteArray(64 * 1024)
+                                while (currentPos <= rangeEnd && !cancelled.get()) {
+                                    val remain = (rangeEnd - currentPos + 1).coerceAtMost(buf.size.toLong()).toInt()
+                                    val n = inp.read(buf, 0, remain)
+                                    if (n <= 0) break
+                                    raf.write(buf, 0, n)
+                                    currentPos += n
+                                    val done = downloaded.addAndGet(n.toLong())
+                                    val now = System.currentTimeMillis()
+                                    val prev = lastEmitMs.get()
+                                    if (now - prev >= 150L && lastEmitMs.compareAndSet(prev, now)) {
+                                        val pct = ((done * 100L) / totalBytes).toInt().coerceIn(0, 100)
+                                        val spd = formatSpeed(done, now - startMs)
+                                        AccountSessionCoordinator.emitUpdateProgress(
+                                            stage = "downloading",
+                                            downloaded = done,
+                                            total = totalBytes,
+                                            percent = pct,
+                                            message = AccountSessionLanguage.text(
+                                                "正在加速下载 ($label · ${workers}线程 · $spd)...",
+                                                "Downloading ($label · ${workers}x · $spd)…",
+                                            ),
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                        if (currentPos <= rangeEnd && !cancelled.get()) {
+                            throw IllegalStateException("分片提前断开")
+                        }
+                    } catch (e: Throwable) {
+                        attempt += 1
+                        if (attempt >= 3) {
+                            if (firstError.compareAndSet(null, e)) {
+                                cancelled.set(true)
+                            }
+                            return@thread
+                        }
+                        try { Thread.sleep(400L * attempt) } catch (_: InterruptedException) {}
+                    } finally {
+                        try { c?.disconnect() } catch (_: Throwable) {}
+                    }
+                }
+            }
+            threads.add(t)
+        }
+
+        for (t in threads) {
+            t.join()
+        }
+        val err = firstError.get()
+        if (err != null) {
+            throw err
+        }
+        val finalSize = downloaded.get()
+        if (finalSize != totalBytes) {
+            throw IllegalStateException(AccountSessionLanguage.text("分片下载大小不完整", "Incomplete parallel download"))
+        }
+        return finalSize
+    }
+
+    private fun downloadSingleStreamToFile(
+        url: String,
+        userAgent: String,
+        partFile: File,
+        label: String,
+    ): Long {
+        var conn: HttpURLConnection? = null
+        try {
+            conn = openHttpConnection(url, userAgent, null, 60_000)
+            val status = conn.responseCode
+            if (status !in 200..299) {
+                throw IllegalStateException(AccountSessionLanguage.text("下载更新包失败（HTTP $status）", "Failed to download update (HTTP $status)"))
+            }
+            val totalBytes = conn.contentLengthLong.takeIf { it > 0L }
+            var downloaded = 0L
+            val startMs = System.currentTimeMillis()
+            var lastEmitTime = 0L
+            var lastEmitPercent = -1
+
+            conn.inputStream.use { input ->
+                FileOutputStream(partFile).use { output ->
+                    val buf = ByteArray(64 * 1024)
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n <= 0) break
+                        output.write(buf, 0, n)
+                        downloaded += n
+                        val pct = totalBytes?.let { ((downloaded * 100L) / it).toInt().coerceIn(0, 100) }
+                        val now = System.currentTimeMillis()
+                        if (now - lastEmitTime >= 150L || (pct != null && pct != lastEmitPercent)) {
+                            lastEmitTime = now
+                            if (pct != null) lastEmitPercent = pct
+                            val spd = formatSpeed(downloaded, now - startMs)
+                            AccountSessionCoordinator.emitUpdateProgress(
+                                stage = "downloading",
+                                downloaded = downloaded,
+                                total = totalBytes,
+                                percent = pct,
+                                message = AccountSessionLanguage.text(
+                                    "正在下载安装包 ($label · $spd)...",
+                                    "Downloading installer ($label · $spd)…",
+                                ),
+                            )
+                        }
+                    }
+                    output.fd.sync()
+                }
+            }
+            return downloaded
+        } finally {
+            try { conn?.disconnect() } catch (_: Throwable) {}
         }
     }
 
@@ -1082,6 +1350,7 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
         userAgent: String,
         accept: String?,
         readTimeoutMs: Int,
+        rangeHeader: String? = null,
     ): HttpURLConnection {
         var currentUrl = URL(rawUrl)
         if (!currentUrl.protocol.equals("https", ignoreCase = true)) {
@@ -1089,7 +1358,7 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
         }
         for (hop in 0 until 10) {
             val conn = (currentUrl.openConnection() as HttpURLConnection).apply {
-                connectTimeout = 15_000
+                connectTimeout = 12_000
                 readTimeout = readTimeoutMs
                 instanceFollowRedirects = false
                 if (userAgent.isNotEmpty()) {
@@ -1097,6 +1366,9 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
                 }
                 if (!accept.isNullOrEmpty()) {
                     setRequestProperty("Accept", accept)
+                }
+                if (!rangeHeader.isNullOrEmpty()) {
+                    setRequestProperty("Range", rangeHeader)
                 }
             }
             val code = conn.responseCode

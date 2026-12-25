@@ -11,6 +11,57 @@ const DEFAULT_UPDATE_REPO: &str = match option_env!("DIEHAO_UPDATE_REPO") {
   None => "ZOO98/multi-agent-account-manager",
 };
 
+const GITHUB_UPDATE_MIRRORS: &[&str] = &[
+  "https://hk.gh-proxy.com/",
+  "https://edgeone.gh-proxy.com/",
+  "https://gh-proxy.org/",
+  "https://gh-proxy.com/",
+];
+
+fn build_candidate_download_urls(original_url: &str, allow_mirrors: bool) -> Vec<String> {
+  let mut list = vec![original_url.to_string()];
+  if allow_mirrors && original_url.to_ascii_lowercase().starts_with("https://github.com/") {
+    for prefix in GITHUB_UPDATE_MIRRORS {
+      list.push(format!("{prefix}{original_url}"));
+    }
+  }
+  list
+}
+
+#[cfg(any(desktop, test))]
+fn parse_content_range_total(header_val: &str) -> Option<u64> {
+  let (_, total_str) = header_val.rsplit_once('/')?;
+  total_str.trim().parse::<u64>().ok().filter(|&n| n > 0)
+}
+
+#[cfg(any(desktop, test))]
+fn format_transfer_speed(bytes: u64, elapsed_ms: u128) -> String {
+  let secs = (elapsed_ms.max(100) as f64) / 1000.0;
+  let bps = (bytes as f64) / secs;
+  if bps >= 1024.0 * 1024.0 {
+    format!("{:.1} MB/s", bps / (1024.0 * 1024.0))
+  } else if bps >= 1024.0 {
+    format!("{:.0} KB/s", bps / 1024.0)
+  } else {
+    format!("{:.0} B/s", bps)
+  }
+}
+
+#[cfg(any(desktop, test))]
+fn source_label_for_url(raw: &str) -> String {
+  let host = Url::parse(raw)
+    .ok()
+    .and_then(|u| u.host_str().map(|s| s.to_ascii_lowercase()))
+    .unwrap_or_default();
+  if host == "github.com" || host.ends_with(".githubusercontent.com") {
+    "GitHub".to_string()
+  } else if !host.is_empty() {
+    host
+  } else {
+    "Mirror".to_string()
+  }
+}
+
 fn latest_manifest_url() -> String {
   let repo = DEFAULT_UPDATE_REPO.trim().trim_matches('/');
   let repo = if repo.is_empty() { "ZOO98/multi-agent-account-manager" } else { repo };
@@ -433,12 +484,15 @@ pub async fn check_for_updates(app: &AppHandle) -> Result<UpdateCheckResult, Str
   }
 
   let latest_manifest = latest_manifest_url();
-  if let Ok((200..=299, body)) =
-    fetch_text_with_status(app, &latest_manifest, &user_agent, Some("application/json")).await
-  {
-    if let Ok(manifest) = serde_json::from_str::<LatestManifest>(&body) {
-      if let Some(res) = manifest_to_update_result(app, &current_version, platform_key, manifest) {
-        return Ok(res);
+  let manifest_candidates = build_candidate_download_urls(&latest_manifest, true);
+  for cand_url in &manifest_candidates {
+    if let Ok((200..=299, body)) =
+      fetch_text_with_status(app, cand_url, &user_agent, Some("application/json")).await
+    {
+      if let Ok(manifest) = serde_json::from_str::<LatestManifest>(&body) {
+        if let Some(res) = manifest_to_update_result(app, &current_version, platform_key, manifest) {
+          return Ok(res);
+        }
       }
     }
   }
@@ -519,6 +573,334 @@ fn emit_progress(
 }
 
 #[cfg(desktop)]
+#[derive(Clone)]
+struct DesktopSourceProbe {
+  url: String,
+  supports_range: bool,
+  total_bytes: Option<u64>,
+  label: String,
+}
+
+#[cfg(desktop)]
+async fn probe_fastest_desktop_source(
+  candidates: &[String],
+  user_agent: &str,
+) -> DesktopSourceProbe {
+  const PROBE_BYTES: usize = 256 * 1024;
+  let Ok(probe_client) = build_http_client(user_agent, 8) else {
+    let first = candidates.first().cloned().unwrap_or_default();
+    return DesktopSourceProbe {
+      label: source_label_for_url(&first),
+      url: first,
+      supports_range: false,
+      total_bytes: None,
+    };
+  };
+
+  let mut set = tokio::task::JoinSet::new();
+  for cand in candidates {
+    let cli = probe_client.clone();
+    let cand_url = cand.clone();
+    set.spawn(async move {
+      let mut resp = cli
+        .get(&cand_url)
+        .header("Range", format!("bytes=0-{}", PROBE_BYTES - 1))
+        .send()
+        .await
+        .ok()?;
+      if resp.url().scheme() != "https" {
+        return None;
+      }
+      let status = resp.status().as_u16();
+      if status != 206 && status != 200 {
+        return None;
+      }
+      let supports_range = status == 206;
+      let total_bytes = if supports_range {
+        resp
+          .headers()
+          .get("content-range")
+          .and_then(|v| v.to_str().ok())
+          .and_then(parse_content_range_total)
+      } else {
+        resp.content_length().filter(|&n| n > 0)
+      };
+      let mut read_bytes: usize = 0;
+      while read_bytes < PROBE_BYTES {
+        match resp.chunk().await {
+          Ok(Some(chunk)) => read_bytes = read_bytes.saturating_add(chunk.len()),
+          Ok(None) => break,
+          Err(_) => return None,
+        }
+      }
+      if read_bytes >= 32 * 1024 || total_bytes.is_some_and(|t| (read_bytes as u64) >= t) {
+        Some(DesktopSourceProbe {
+          label: source_label_for_url(&cand_url),
+          url: cand_url,
+          supports_range,
+          total_bytes,
+        })
+      } else {
+        None
+      }
+    });
+  }
+
+  let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(9);
+  while let Ok(Some(joined)) = tokio::time::timeout_at(deadline, set.join_next()).await {
+    if let Ok(Some(winner)) = joined {
+      set.abort_all();
+      return winner;
+    }
+  }
+  set.abort_all();
+  let first = candidates.first().cloned().unwrap_or_default();
+  DesktopSourceProbe {
+    label: source_label_for_url(&first),
+    url: first,
+    supports_range: false,
+    total_bytes: None,
+  }
+}
+
+#[cfg(desktop)]
+async fn download_single_stream_desktop(
+  app: &AppHandle,
+  client: &reqwest::Client,
+  url: &str,
+  label: &str,
+  part_path: &std::path::Path,
+) -> Result<(u64, String), String> {
+  use sha2::{Digest, Sha256};
+  use std::io::Write;
+
+  let _ = std::fs::remove_file(part_path);
+  let mut resp = client
+    .get(url)
+    .send()
+    .await
+    .map_err(|e| format!("下载更新包失败: {e}"))?;
+  if resp.url().scheme() != "https" {
+    return Err("下载响应重定向到了非 HTTPS 地址".to_string());
+  }
+  if !resp.status().is_success() {
+    return Err(format!("下载更新包失败（HTTP {}）", resp.status().as_u16()));
+  }
+
+  let total = resp.content_length().filter(|&n| n > 0);
+  let mut file =
+    std::fs::File::create(part_path).map_err(|e| format!("创建临时更新文件失败: {e}"))?;
+  let mut hasher = Sha256::new();
+  let mut downloaded: u64 = 0;
+  let started = std::time::Instant::now();
+  let mut last_emit = std::time::Instant::now();
+  let mut last_percent: Option<u8> = None;
+
+  while let Some(chunk) = resp.chunk().await.map_err(|e| {
+    let _ = std::fs::remove_file(part_path);
+    format!("读取下载数据失败: {e}")
+  })? {
+    file.write_all(&chunk).map_err(|e| {
+      let _ = std::fs::remove_file(part_path);
+      format!("写入临时更新文件失败: {e}")
+    })?;
+    hasher.update(&chunk);
+    downloaded = downloaded.saturating_add(chunk.len() as u64);
+
+    let pct = total.map(|t| ((downloaded.saturating_mul(100)) / t).min(100) as u8);
+    if last_emit.elapsed() >= std::time::Duration::from_millis(150)
+      || (pct.is_some() && pct != last_percent)
+    {
+      last_emit = std::time::Instant::now();
+      last_percent = pct;
+      let spd = format_transfer_speed(downloaded, started.elapsed().as_millis());
+      emit_progress(
+        app,
+        "downloading",
+        downloaded,
+        total,
+        pct,
+        &format!("正在下载更新包 ({label} · {spd})..."),
+      );
+    }
+  }
+
+  file.flush().map_err(|e| format!("刷新缓存失败: {e}"))?;
+  Ok((downloaded, format!("{:x}", hasher.finalize())))
+}
+
+#[cfg(desktop)]
+async fn download_parallel_range_desktop(
+  app: &AppHandle,
+  client: &reqwest::Client,
+  url: &str,
+  label: &str,
+  total_bytes: u64,
+  part_path: &std::path::Path,
+) -> Result<(u64, String), String> {
+  use sha2::{Digest, Sha256};
+  use std::io::{Read, Write};
+  use std::sync::atomic::AtomicU64;
+  use std::sync::Arc;
+
+  const WORKERS: u64 = 4;
+  let chunk_size = total_bytes.div_ceil(WORKERS);
+  let downloaded = Arc::new(AtomicU64::new(0));
+  let started = std::time::Instant::now();
+  let last_emit_ms = Arc::new(AtomicU64::new(0));
+  let mut shard_paths = Vec::new();
+  let mut set = tokio::task::JoinSet::new();
+
+  for idx in 0..WORKERS {
+    let start = idx * chunk_size;
+    if start >= total_bytes {
+      break;
+    }
+    let end = (start + chunk_size - 1).min(total_bytes - 1);
+    let shard_path = part_path.with_extension(format!("part.{idx}"));
+    let _ = std::fs::remove_file(&shard_path);
+    shard_paths.push(shard_path.clone());
+
+    let cli = client.clone();
+    let req_url = url.to_string();
+    let lbl = label.to_string();
+    let app_h = app.clone();
+    let dl_cnt = Arc::clone(&downloaded);
+    let emit_gate = Arc::clone(&last_emit_ms);
+
+    set.spawn(async move {
+      let mut cur = start;
+      let mut attempt = 0u32;
+      let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&shard_path)
+        .map_err(|e| format!("创建分片文件失败: {e}"))?;
+
+      while cur <= end {
+        let res = async {
+          let mut resp = cli
+            .get(&req_url)
+            .header("Range", format!("bytes={cur}-{end}"))
+            .send()
+            .await
+            .map_err(|e| format!("分片请求失败: {e}"))?;
+          if resp.url().scheme() != "https" {
+            return Err("分片重定向到了非 HTTPS 地址".to_string());
+          }
+          if resp.status().as_u16() != 206 {
+            return Err(format!("分片状态码异常: HTTP {}", resp.status().as_u16()));
+          }
+          while let Some(chunk) = resp.chunk().await.map_err(|e| format!("读取分片失败: {e}"))? {
+            let max_take = ((end - cur) + 1) as usize;
+            let slice = if chunk.len() > max_take {
+              &chunk[..max_take]
+            } else {
+              &chunk[..]
+            };
+            f.write_all(slice).map_err(|e| format!("写入分片失败: {e}"))?;
+            cur = cur.saturating_add(slice.len() as u64);
+            let done = dl_cnt.fetch_add(slice.len() as u64, Ordering::Relaxed) + slice.len() as u64;
+            let now_ms = started.elapsed().as_millis() as u64;
+            let prev = emit_gate.load(Ordering::Relaxed);
+            if now_ms.saturating_sub(prev) >= 150
+              && emit_gate
+                .compare_exchange(prev, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+            {
+              let pct = ((done.saturating_mul(100)) / total_bytes).min(100) as u8;
+              let spd = format_transfer_speed(done, now_ms as u128);
+              emit_progress(
+                &app_h,
+                "downloading",
+                done,
+                Some(total_bytes),
+                Some(pct),
+                &format!("正在加速下载 ({lbl} · {WORKERS}线程 · {spd})..."),
+              );
+            }
+            if cur > end {
+              break;
+            }
+          }
+          if cur <= end {
+            Err("分片提前断开".to_string())
+          } else {
+            Ok(())
+          }
+        }
+        .await;
+
+        match res {
+          Ok(()) => break,
+          Err(err) => {
+            attempt += 1;
+            if attempt >= 3 {
+              return Err(err);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(400 * attempt as u64)).await;
+          }
+        }
+      }
+      f.flush().map_err(|e| format!("刷新分片失败: {e}"))?;
+      Ok::<(), String>(())
+    });
+  }
+
+  let mut first_err: Option<String> = None;
+  while let Some(joined) = set.join_next().await {
+    match joined {
+      Ok(Ok(())) => {}
+      Ok(Err(e)) => {
+        if first_err.is_none() {
+          first_err = Some(e);
+          set.abort_all();
+        }
+      }
+      Err(e) => {
+        if first_err.is_none() {
+          first_err = Some(format!("分片任务异常: {e}"));
+          set.abort_all();
+        }
+      }
+    }
+  }
+  if let Some(err) = first_err {
+    for sp in &shard_paths {
+      let _ = std::fs::remove_file(sp);
+    }
+    return Err(err);
+  }
+
+  let _ = std::fs::remove_file(part_path);
+  let mut out =
+    std::fs::File::create(part_path).map_err(|e| format!("合并更新包失败: {e}"))?;
+  let mut hasher = Sha256::new();
+  let mut merged: u64 = 0;
+  let mut buf = [0u8; 64 * 1024];
+  for sp in &shard_paths {
+    let mut sf = std::fs::File::open(sp).map_err(|e| format!("读取分片失败: {e}"))?;
+    loop {
+      let n = sf.read(&mut buf).map_err(|e| format!("读取分片数据失败: {e}"))?;
+      if n == 0 {
+        break;
+      }
+      out.write_all(&buf[..n]).map_err(|e| format!("写入合并文件失败: {e}"))?;
+      hasher.update(&buf[..n]);
+      merged = merged.saturating_add(n as u64);
+    }
+    let _ = std::fs::remove_file(sp);
+  }
+  out.flush().map_err(|e| format!("刷新合并文件失败: {e}"))?;
+  if merged != total_bytes {
+    let _ = std::fs::remove_file(part_path);
+    return Err("分片合并后大小不一致".to_string());
+  }
+  Ok((merged, format!("{:x}", hasher.finalize())))
+}
+
+#[cfg(desktop)]
 async fn download_to_updates_cache(
   app: &AppHandle,
   url: &str,
@@ -526,8 +908,6 @@ async fn download_to_updates_cache(
   filename: &str,
   user_agent: &str,
 ) -> Result<(std::path::PathBuf, u64), String> {
-  use sha2::{Digest, Sha256};
-  use std::io::Write;
   use tauri::Manager;
 
   let cache_root = app
@@ -554,66 +934,75 @@ async fn download_to_updates_cache(
   let part_path = updates_dir.join(format!("{filename}.part"));
   let _ = std::fs::remove_file(&part_path);
 
-  emit_progress(app, "downloading", 0, None, Some(0), "正在连接下载服务器...");
+  emit_progress(app, "downloading", 0, None, Some(0), "正在测速选择最快下载源...");
 
+  let candidates = build_candidate_download_urls(url, expected_hex.is_some());
+  let probe = probe_fastest_desktop_source(&candidates, user_agent).await;
   let client = build_http_client(user_agent, 600)?;
-  let mut resp = client
-    .get(url)
-    .send()
-    .await
-    .map_err(|e| format!("下载更新包失败: {e}"))?;
 
-  if resp.url().scheme() != "https" {
-    return Err("下载响应重定向到了非 HTTPS 地址".to_string());
-  }
-  if !resp.status().is_success() {
-    return Err(format!("下载更新包失败（HTTP {}）", resp.status().as_u16()));
-  }
-
-  let total = resp.content_length().filter(|&n| n > 0);
-  let mut file =
-    std::fs::File::create(&part_path).map_err(|e| format!("创建临时更新文件失败: {e}"))?;
-  let mut hasher = Sha256::new();
-  let mut downloaded: u64 = 0;
-  let mut last_emit = std::time::Instant::now();
-  let mut last_percent: Option<u8> = None;
-
-  while let Some(chunk) = resp
-    .chunk()
-    .await
-    .map_err(|e| {
-      let _ = std::fs::remove_file(&part_path);
-      format!("读取下载数据失败: {e}")
-    })?
+  let primary_res = if probe.supports_range
+    && probe.total_bytes.is_some_and(|t| t >= 4 * 1024 * 1024)
   {
-    file.write_all(&chunk).map_err(|e| {
-      let _ = std::fs::remove_file(&part_path);
-      format!("写入临时更新文件失败: {e}")
-    })?;
-    hasher.update(&chunk);
-    downloaded = downloaded.saturating_add(chunk.len() as u64);
+    download_parallel_range_desktop(
+      app,
+      &client,
+      &probe.url,
+      &probe.label,
+      probe.total_bytes.unwrap_or(0),
+      &part_path,
+    )
+    .await
+  } else {
+    download_single_stream_desktop(app, &client, &probe.url, &probe.label, &part_path).await
+  };
 
-    let pct = total.map(|t| ((downloaded.saturating_mul(100)) / t).min(100) as u8);
-    if last_emit.elapsed() >= std::time::Duration::from_millis(150) || (pct.is_some() && pct != last_percent) {
-      last_emit = std::time::Instant::now();
-      last_percent = pct;
-      emit_progress(app, "downloading", downloaded, total, pct, "正在下载更新包...");
+  let (downloaded, actual_hex) = match primary_res {
+    Ok((dl, sha)) => {
+      if let Some(ref want) = expected_hex {
+        if sha != *want && probe.url != url {
+          let _ = std::fs::remove_file(&part_path);
+          emit_progress(
+            app,
+            "downloading",
+            0,
+            None,
+            Some(0),
+            "加速源校验不一致，正在切换 GitHub 官方源重试...",
+          );
+          download_single_stream_desktop(app, &client, url, "GitHub", &part_path).await?
+        } else {
+          (dl, sha)
+        }
+      } else {
+        (dl, sha)
+      }
     }
-  }
-
-  file.flush().map_err(|e| format!("刷新缓存失败: {e}"))?;
-  drop(file);
+    Err(primary_err) => {
+      let _ = std::fs::remove_file(&part_path);
+      if probe.url == url {
+        return Err(primary_err);
+      }
+      emit_progress(
+        app,
+        "downloading",
+        0,
+        None,
+        Some(0),
+        "加速源异常，正在切换 GitHub 官方源重试...",
+      );
+      download_single_stream_desktop(app, &client, url, "GitHub", &part_path).await?
+    }
+  };
 
   emit_progress(
     app,
     "verifying",
     downloaded,
-    total.or(Some(downloaded)),
+    Some(downloaded),
     Some(100),
     "正在校验更新包完整性...",
   );
 
-  let actual_hex = format!("{:x}", hasher.finalize());
   if let Some(want) = expected_hex {
     if actual_hex != want {
       let _ = std::fs::remove_file(&part_path);
@@ -1632,5 +2021,29 @@ mod tests {
     let flat: serde_json::Value = serde_json::from_str(raw).expect("flat json");
     let parsed_flat = parse_remote_thanks_config(flat).expect("parse flat thanks");
     assert_eq!(parsed_flat.wechat.len(), 1);
+  }
+
+  #[test]
+  fn update_mirror_candidates_and_range_parser() {
+    let gh = "https://github.com/ZOO98/multi-agent-account-manager/releases/download/v0.9.18/app.apk";
+    let with_mirrors = build_candidate_download_urls(gh, true);
+    assert_eq!(with_mirrors.len(), 1 + GITHUB_UPDATE_MIRRORS.len());
+    assert_eq!(with_mirrors[0], gh);
+    assert!(with_mirrors[1].starts_with("https://hk.gh-proxy.com/https://github.com/"));
+
+    let without_sha = build_candidate_download_urls(gh, false);
+    assert_eq!(without_sha, vec![gh.to_string()]);
+
+    assert_eq!(
+      parse_content_range_total("bytes 0-262143/44559960"),
+      Some(44_559_960)
+    );
+    assert_eq!(parse_content_range_total("bytes 0-10/*"), None);
+    assert_eq!(source_label_for_url(gh), "GitHub");
+    assert_eq!(
+      source_label_for_url("https://hk.gh-proxy.com/https://github.com/x"),
+      "hk.gh-proxy.com"
+    );
+    assert_eq!(format_transfer_speed(2 * 1024 * 1024, 1000), "2.0 MB/s");
   }
 }
