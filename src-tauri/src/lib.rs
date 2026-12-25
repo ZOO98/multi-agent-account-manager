@@ -2,6 +2,7 @@ mod brain_workspace;
 #[cfg(desktop)]
 mod browser_bridge;
 mod butler_tools;
+mod dm_agent;
 mod desktop_tools;
 mod doc_extract;
 mod extensions;

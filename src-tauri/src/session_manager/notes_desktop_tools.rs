@@ -753,6 +753,248 @@ impl SessionManager {
     followup_opt
   }
 
+  async fn execute_silent_dm_actions(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    caller_key: &AccountKey,
+    caller_name: &str,
+    orig_user_msg: &str,
+    actions: &[crate::dm_agent::DmActionRequest],
+  ) -> (Vec<String>, Option<String>) {
+    enum ResolvedDmTarget {
+      Protocol {
+        key: AccountKey,
+        name: String,
+        proxy_url: Option<Url>,
+        timezone: Option<String>,
+        bound_thread_url: Option<String>,
+        last_remote_event_id: Option<String>,
+      },
+      External {
+        key: AccountKey,
+        name: String,
+        agent: ExternalAgentRecord,
+      },
+    }
+
+    let resolved_list: Vec<(String, String, Result<ResolvedDmTarget, String>)> = {
+      let locked = self.inner.lock().await;
+      actions
+        .iter()
+        .map(|act| {
+          let q = act.to.trim();
+          let q_low = q.to_lowercase();
+
+          // Match online protocol accounts first (exact then partial)
+          let acc_match = locked
+            .store
+            .accounts
+            .iter()
+            .filter(|a| a.auth_state != AuthState::LoggedOut)
+            .find(|a| a.alias.trim().to_lowercase() == q_low)
+            .or_else(|| {
+              locked
+                .store
+                .accounts
+                .iter()
+                .filter(|a| a.auth_state != AuthState::LoggedOut)
+                .find(|a| a.alias.trim().to_lowercase().contains(&q_low))
+            });
+
+          // Match external agents (exact then partial)
+          let ext_match = locked
+            .store
+            .external_agents
+            .iter()
+            .find(|e| e.name.trim().to_lowercase() == q_low)
+            .or_else(|| {
+              locked
+                .store
+                .external_agents
+                .iter()
+                .find(|e| e.name.trim().to_lowercase().contains(&q_low))
+            });
+
+          // Prefer exact match if one is exact and the other is partial
+          let pick_ext = match (acc_match, ext_match) {
+            (Some(a), Some(e)) => {
+              let a_exact = a.alias.trim().to_lowercase() == q_low;
+              let e_exact = e.name.trim().to_lowercase() == q_low;
+              e_exact && !a_exact
+            }
+            (None, Some(_)) => true,
+            _ => false,
+          };
+
+          let res = if pick_ext {
+            let ext = ext_match.unwrap().clone();
+            let tkey = ext.account_key();
+            if tkey == *caller_key {
+              Err("不能向自己发起内部私信".to_string())
+            } else {
+              Ok(ResolvedDmTarget::External {
+                key: tkey,
+                name: ext.name.clone(),
+                agent: ext,
+              })
+            }
+          } else if let Some(acc) = acc_match {
+            let tkey = AccountKey {
+              provider_id: acc.provider_id.clone(),
+              uuid: acc.uuid.clone(),
+            };
+            if tkey == *caller_key {
+              Err("不能向自己发起内部私信".to_string())
+            } else {
+              let proxy_url = Self::resolve_account_effective_proxy(&locked.store, acc)
+                .ok()
+                .flatten();
+              let direct_chat = locked.store.cue_direct_chats.iter().find(|c| {
+                c.provider_id.as_ref().unwrap_or(&ProviderId::cue()) == &acc.provider_id
+                  && c.account_uuid == acc.uuid
+              });
+              Ok(ResolvedDmTarget::Protocol {
+                key: tkey,
+                name: acc.alias.clone(),
+                proxy_url,
+                timezone: acc.timezone.clone(),
+                bound_thread_url: direct_chat.and_then(|c| c.thread_url.clone()),
+                last_remote_event_id: direct_chat.and_then(|c| c.last_remote_event_id.clone()),
+              })
+            }
+          } else {
+            Err(format!("未找到在线成员「{q}」"))
+          };
+          (q.to_string(), act.message.clone(), res)
+        })
+        .collect()
+    };
+
+    let mut set = tokio::task::JoinSet::new();
+    for (idx, (raw_to, msg_body, resolved)) in resolved_list.into_iter().enumerate() {
+      let mgr_c = Arc::clone(self);
+      let app_c = app.clone();
+      let from_name = caller_name.to_string();
+      set.spawn(async move {
+        let target = match resolved {
+          Ok(t) => t,
+          Err(err) => return (idx, raw_to, false, err),
+        };
+        let dm_prompt = format!(
+          "[叠号内部静默私信 · 来自「{from_name}」]\n{msg_body}\n\n（请直接、简洁回复实质进度或执行结果，无需寒暄，且不要再输出 dm_action。）"
+        );
+        let (ptx, _prx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let fut = async {
+          match target {
+            ResolvedDmTarget::Protocol {
+              key,
+              name,
+              proxy_url,
+              timezone,
+              bound_thread_url,
+              last_remote_event_id,
+            } => {
+              let out = Self::execute_protocol_target_once(
+                &mgr_c,
+                &app_c,
+                &key,
+                proxy_url,
+                timezone,
+                &dm_prompt,
+                &[],
+                bound_thread_url.as_deref(),
+                last_remote_event_id.as_deref(),
+                false,
+                ptx,
+              )
+              .await;
+              match out {
+                super::direct_chat::DirectOutcomeData::Protocol { outcome, .. } => match outcome {
+                  crate::protocol_client::ProtocolOutcome::Ok(reply) => {
+                    let clean: String = crate::dm_agent::strip_dm_action_blocks(&reply.text)
+                      .chars()
+                      .take(3500)
+                      .collect();
+                    (name, true, if clean.trim().is_empty() { "对方已收到但返回为空。".to_string() } else { clean })
+                  }
+                  crate::protocol_client::ProtocolOutcome::NeedsAuth(hint) => {
+                    (name, false, format!("对方需要重新登录：{hint}"))
+                  }
+                  crate::protocol_client::ProtocolOutcome::NeedsApproval { partial_text, .. } => {
+                    let clean: String = partial_text.trim().chars().take(2000).collect();
+                    if clean.is_empty() {
+                      (name, false, "对方请求交互授权确认，暂未自动返回内容".to_string())
+                    } else {
+                      (name, true, clean)
+                    }
+                  }
+                  crate::protocol_client::ProtocolOutcome::FallbackWebView(reason) => {
+                    (name, false, format!("协议请求受阻：{reason}"))
+                  }
+                },
+                _ => (name, false, "返回类型异常".to_string()),
+              }
+            }
+            ResolvedDmTarget::External { key, name, agent } => {
+              let res = Self::execute_external_target_once(
+                &mgr_c,
+                &app_c,
+                &key,
+                "",
+                &agent,
+                &dm_prompt,
+                &[],
+                ptx,
+              )
+              .await;
+              match res {
+                Ok(text) => {
+                  let clean: String = crate::dm_agent::strip_dm_action_blocks(&text)
+                    .chars()
+                    .take(3500)
+                    .collect();
+                  (name, true, if clean.trim().is_empty() { "对方已处理完成。".to_string() } else { clean })
+                }
+                Err(err) => (name, false, err),
+              }
+            }
+          }
+        };
+        match tokio::time::timeout(std::time::Duration::from_secs(90), fut).await {
+          Ok((peer_name, ok, reply)) => (idx, peer_name, ok, reply),
+          Err(_) => (idx, raw_to, false, "等待对方回复超时（90s）".to_string()),
+        }
+      });
+    }
+
+    let mut ordered = Vec::new();
+    while let Some(joined) = set.join_next().await {
+      if let Ok(item) = joined {
+        ordered.push(item);
+      }
+    }
+    ordered.sort_by_key(|(idx, _, _, _)| *idx);
+
+    let mut badges = Vec::with_capacity(ordered.len());
+    let mut results = Vec::with_capacity(ordered.len());
+    for (_, peer_name, ok, reply) in ordered {
+      if ok {
+        badges.push(format!("> 🔗 已私下联络「{peer_name}」并拿到回执"));
+      } else {
+        let short_err: String = reply.chars().take(80).collect();
+        badges.push(format!("> ⚠️ 私下联络「{peer_name}」失败：{short_err}"));
+      }
+      results.push((peer_name, ok, reply));
+    }
+
+    let followup = if results.is_empty() {
+      None
+    } else {
+      Some(crate::dm_agent::build_dm_followup_prompt(orig_user_msg, &results))
+    };
+    (badges, followup)
+  }
+
   #[allow(clippy::too_many_arguments)]
   pub(super) async fn handle_direct_reply_note_actions(
     self: &Arc<Self>,
@@ -811,6 +1053,90 @@ impl SessionManager {
       }
     }
 
+    // 2. Native silent cross-agent DM channel (`dm_action`: consult peers in background)
+    let dm_acts = crate::dm_agent::parse_dm_actions(raw_reply);
+    let mut dm_followup: Option<String> = None;
+    if !dm_acts.is_empty() {
+      let target_id = format!("{}:{}", key.provider_id.as_str(), key.uuid);
+      let caller_name = {
+        let locked = self.inner.lock().await;
+        locked
+          .store
+          .accounts
+          .iter()
+          .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
+          .map(|a| a.alias.clone())
+          .or_else(|| external_agent.as_ref().map(|e| e.name.clone()))
+          .unwrap_or_else(|| "助手".to_string())
+      };
+      if allow_read_followup {
+        let peer_names: Vec<&str> = dm_acts.iter().map(|a| a.to.as_str()).collect();
+        let stage_snap = {
+          let mut locked = self.inner.lock().await;
+          if let Some(msg) =
+            Self::find_message_mut_locked(&mut locked.store, "direct", &target_id, assistant_msg_id)
+          {
+            msg.content = crate::dm_agent::strip_dm_action_blocks(&msg.content);
+            msg.stage_label = Some(format!("正在私下联络：{}…", peer_names.join("、")));
+            Some(Self::snapshot_from_locked(&locked))
+          } else {
+            None
+          }
+        };
+        if let Some(snap) = stage_snap {
+          self.emit_snapshot(app, &snap);
+        }
+
+        let (dm_badges, followup_opt) = self
+          .execute_silent_dm_actions(app, key, &caller_name, orig_content, &dm_acts)
+          .await;
+        dm_followup = followup_opt;
+
+        let done_snap = {
+          let mut locked = self.inner.lock().await;
+          if let Some(msg) =
+            Self::find_message_mut_locked(&mut locked.store, "direct", &target_id, assistant_msg_id)
+          {
+            let cleaned = crate::dm_agent::strip_dm_action_blocks(&msg.content);
+            msg.stage_label = None;
+            if !dm_badges.is_empty() {
+              let badge_block = dm_badges.join("\n");
+              msg.content = if cleaned.is_empty() {
+                badge_block
+              } else {
+                format!("{cleaned}\n\n{badge_block}")
+              };
+            } else {
+              msg.content = cleaned;
+            }
+            locked.persist_or_notify(MessageWrites::Only(assistant_msg_id));
+            Some(Self::snapshot_from_locked(&locked))
+          } else {
+            None
+          }
+        };
+        if let Some(snap) = done_snap {
+          self.emit_snapshot(app, &snap);
+        }
+      } else {
+        let strip_snap = {
+          let mut locked = self.inner.lock().await;
+          if let Some(msg) =
+            Self::find_message_mut_locked(&mut locked.store, "direct", &target_id, assistant_msg_id)
+          {
+            msg.content = crate::dm_agent::strip_dm_action_blocks(&msg.content);
+            locked.persist_or_notify(MessageWrites::Only(assistant_msg_id));
+            Some(Self::snapshot_from_locked(&locked))
+          } else {
+            None
+          }
+        };
+        if let Some(snap) = strip_snap {
+          self.emit_snapshot(app, &snap);
+        }
+      }
+    }
+
     let note_followup = self
       .process_ai_note_actions_for_direct(
         app,
@@ -822,15 +1148,25 @@ impl SessionManager {
       )
       .await;
 
-    let (followup_prompt, followup_stage) = match (vault_followup, note_followup) {
-      (Some(vf), Some(nf)) => (
-        format!("{vf}\n\n{nf}"),
-        "本地保险箱与笔记已处理，继续回复…".to_string(),
-      ),
-      (Some(vf), None) => (vf, "本地保险箱已处理，继续回复…".to_string()),
-      (None, Some(nf)) => (nf, "已读取笔记，继续回复…".to_string()),
-      (None, None) => return,
-    };
+    let mut combined_followups = Vec::new();
+    let mut stage_parts = Vec::new();
+    if let Some(vf) = vault_followup {
+      combined_followups.push(vf);
+      stage_parts.push("本地保险箱");
+    }
+    if let Some(df) = dm_followup {
+      combined_followups.push(df);
+      stage_parts.push("内部私信回执");
+    }
+    if let Some(nf) = note_followup {
+      combined_followups.push(nf);
+      stage_parts.push("笔记读取");
+    }
+    if combined_followups.is_empty() {
+      return;
+    }
+    let followup_prompt = combined_followups.join("\n\n");
+    let followup_stage = format!("{}已完成，继续汇总回复…", stage_parts.join("与"));
 
     let prep = {
       let mut locked = self.inner.lock().await;

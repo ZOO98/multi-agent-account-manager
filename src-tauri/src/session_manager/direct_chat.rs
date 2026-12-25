@@ -10,7 +10,7 @@ pub(crate) enum ResolvedBrainTarget {
   External(ExternalAgentRecord),
 }
 
-enum DirectOutcomeData {
+pub(super) enum DirectOutcomeData {
   Protocol {
     target_key: AccountKey,
     proxy_url: Option<Url>,
@@ -1834,6 +1834,16 @@ impl SessionManager {
           ctx_prompt = Some(format!("{vault_prefix}\n\n{base_user}"));
         }
       }
+      if let Some(dm_prefix) = crate::dm_agent::build_dm_roster_prompt(&locked.store, &key) {
+        let base_user = ctx_prompt.take().unwrap_or_else(|| {
+          if content.is_empty() && !atts.is_empty() {
+            "请查看并处理我上传的附件。".to_string()
+          } else {
+            content.clone()
+          }
+        });
+        ctx_prompt = Some(format!("{dm_prefix}\n\n{base_user}"));
+      }
       if !key.provider_id.is_external() {
         if let Some(cu_prefix) = Self::build_context_desktop_prompt(&locked) {
           let chat_key = format!("direct:{}:{}", key.provider_id.as_str(), uuid);
@@ -2006,7 +2016,7 @@ impl SessionManager {
   }
 
   #[allow(clippy::too_many_arguments)]
-  async fn execute_external_target_once(
+  pub(super) async fn execute_external_target_once(
     mgr: &Arc<Self>,
     #[cfg_attr(not(desktop), allow(unused_variables))] app_handle: &AppHandle,
     #[cfg_attr(not(desktop), allow(unused_variables))] channel_key: &AccountKey,
@@ -2201,7 +2211,7 @@ impl SessionManager {
   }
 
   #[allow(clippy::too_many_arguments)]
-  async fn execute_protocol_target_once(
+  pub(super) async fn execute_protocol_target_once(
     mgr: &Arc<Self>,
     app_handle: &AppHandle,
     target_key: &AccountKey,
