@@ -32,7 +32,7 @@ pub const SYNC_BUNDLE_VERSION: u32 = 1;
 pub const SYNC_BUNDLE_GZIP_VERSION: u32 = 2;
 pub const PBKDF2_ITERATIONS: u32 = 120_000;
 pub const MAX_SYNC_BODY_BYTES: usize = 128 * 1024 * 1024;
-const SYNC_BUNDLE_GZIP_THRESHOLD_BYTES: usize = 8 * 1024 * 1024;
+const SYNC_BUNDLE_GZIP_THRESHOLD_BYTES: usize = 32 * 1024;
 const MAX_SYNC_DECOMPRESSED_BYTES: usize = 256 * 1024 * 1024;
 pub const MAX_RELAY_BODY_BYTES: usize = 2 * 1024 * 1024;
 pub const OFFICIAL_RELAY_URL: &str = match option_env!("MAAM_RELAY_URL") {
@@ -266,7 +266,7 @@ pub fn encrypt_sync_bundle(payload: &SyncBundlePayload, passphrase: &str) -> Res
   let raw_json = serde_json::to_vec(payload).map_err(|e| format!("序列化同步数据失败: {e}"))?;
   let (plaintext, bundle_version) = if raw_json.len() > SYNC_BUNDLE_GZIP_THRESHOLD_BYTES {
     use std::io::Write as _;
-    let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
     if enc.write_all(&raw_json).is_ok() {
       match enc.finish() {
         Ok(gz) if gz.len() < raw_json.len() => (gz, SYNC_BUNDLE_GZIP_VERSION),
@@ -2592,6 +2592,25 @@ mod tests {
     let legacy_enc = encrypt_sync_bundle(&legacy_payload, "pass1234").expect("legacy encrypt");
     let legacy_dec = decrypt_sync_bundle(&legacy_enc, "pass1234").expect("legacy decrypt");
     assert!(legacy_dec.app_config.is_none());
+
+    let mut large_payload = legacy_dec;
+    large_payload.notes.push(NoteRecord {
+      id: "large-note".to_string(),
+      title: "Gzip threshold test".to_string(),
+      content: "Diehao sync payload compression verification line.\n".repeat(1200),
+      tags: vec!["sync".to_string()],
+      pinned: false,
+      source_label: None,
+      created_at_ms: 1700000000000,
+      updated_at_ms: 1700000000000,
+    });
+    let large_enc = encrypt_sync_bundle(&large_payload, "pass1234").expect("large encrypt");
+    let large_env: EncryptedSyncEnvelope =
+      serde_json::from_str(&large_enc).expect("parse large envelope");
+    assert_eq!(large_env.version, SYNC_BUNDLE_GZIP_VERSION);
+    assert!(large_enc.len() < 16 * 1024);
+    let large_dec = decrypt_sync_bundle(&large_enc, "pass1234").expect("large decrypt");
+    assert_eq!(large_dec.notes.len(), large_payload.notes.len());
   }
 
   #[test]
