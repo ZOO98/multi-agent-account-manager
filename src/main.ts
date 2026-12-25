@@ -12642,8 +12642,11 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
             })
             .join("");
 
+    const effectiveMcpTransport = isDesktop ? bModal.mcpTransportDraft : "http";
     const mcpTabHtml = `
-      <div class="mcp-section-box">
+      ${
+        isDesktop
+          ? `<div class="mcp-section-box">
         <div class="mcp-section-head">
           <span class="mcp-section-title">${tHtml("本地 MCP Server（开放叠号能力给 Claude Code / Codex）")}</span>
           <span class="cu-perm-pill ${localMcpSt?.running ? "ok" : "warn"}">${localMcpSt?.running ? tHtml("运行中") : tHtml("未启动")}</span>
@@ -12668,29 +12671,38 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           <button id="mcp-local-copy-cfg-btn" class="mini-btn" type="button">${tHtml("复制 Claude / Codex 配置")}</button>
         </div>
         ${localMcpSt?.lastError ? `<div class="mcp-test-err">${escapeHtml(localMcpSt.lastError)}</div>` : ""}
-      </div>
+      </div>`
+          : `<div class="mcp-section-box">
+        <div class="mcp-section-title">${tHtml("内置叠号控制工具（手机端自动生效）")}</div>
+        <div class="modal-desc">${tHtml("API 管家与内置大脑已原生内置 12 项叠号控制工具（查账号额度、测代理池延迟、切换节点/换 IP、急停或重置群聊、切协作模式、读写笔记），无需开电脑即可直接调起。下方可继续接入远程 HTTP MCP 服务。")}</div>
+      </div>`
+      }
 
       <div class="mcp-section-box">
-        <div class="mcp-section-title">${tHtml("接入外部 MCP 工具（内置大脑自动调用）")}</div>
+        <div class="mcp-section-title">${tHtml("接入外部 MCP 工具（内置大脑与 API 管家自动调用）")}</div>
         <div class="skill-presets-row">
           <span class="skill-presets-label">${tHtml("预设：")}</span>
-          <button class="skill-preset-chip" data-mcp-preset="playwright" type="button">+ Playwright ${tHtml("浏览器")}</button>
-          <button class="skill-preset-chip" data-mcp-preset="filesystem" type="button">+ ${tHtml("桌面文件")}</button>
+          ${
+            isDesktop
+              ? `<button class="skill-preset-chip" data-mcp-preset="playwright" type="button">+ Playwright ${tHtml("浏览器")}</button>
+          <button class="skill-preset-chip" data-mcp-preset="filesystem" type="button">+ ${tHtml("桌面文件")}</button>`
+              : ""
+          }
           <button class="skill-preset-chip" data-mcp-preset="http" type="button">+ HTTP MCP</button>
         </div>
         <div class="cu-grid-row">
           <div class="cu-field">
-            <input id="mcp-srv-name" class="modal-input" maxlength="40" placeholder="${tHtml("扩展名称（如：Playwright）")}" value="${escapeHtml(bModal.mcpNameDraft)}" ${saving ? "disabled" : ""} />
+            <input id="mcp-srv-name" class="modal-input" maxlength="40" placeholder="${tHtml(isDesktop ? "扩展名称（如：Playwright）" : "远程 MCP 名称（如：云端工具）")}" value="${escapeHtml(bModal.mcpNameDraft)}" ${saving ? "disabled" : ""} />
           </div>
           <div class="cu-field cu-field-sm">
             <select id="mcp-srv-transport" class="modal-input" ${saving ? "disabled" : ""}>
-              <option value="stdio" ${bModal.mcpTransportDraft === "stdio" ? "selected" : ""}>Stdio</option>
-              <option value="http" ${bModal.mcpTransportDraft === "http" ? "selected" : ""}>HTTP</option>
+              ${isDesktop ? `<option value="stdio" ${effectiveMcpTransport === "stdio" ? "selected" : ""}>Stdio</option>` : ""}
+              <option value="http" ${effectiveMcpTransport === "http" ? "selected" : ""}>HTTP</option>
             </select>
           </div>
         </div>
         ${
-          bModal.mcpTransportDraft === "stdio"
+          effectiveMcpTransport === "stdio"
             ? `
               <div class="cu-grid-row">
                 <div class="cu-field cu-field-sm">
@@ -12704,7 +12716,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
             : `
               <div class="cu-grid-row">
                 <div class="cu-field">
-                  <input id="mcp-srv-url" class="modal-input" placeholder="http://127.0.0.1:8931/mcp" value="${escapeHtml(bModal.mcpUrlDraft)}" ${saving ? "disabled" : ""} />
+                  <input id="mcp-srv-url" class="modal-input" placeholder="https://your-mcp.example.com/mcp" value="${escapeHtml(bModal.mcpUrlDraft)}" ${saving ? "disabled" : ""} />
                 </div>
                 <div class="cu-field cu-field-sm">
                   <input id="mcp-srv-token" class="modal-input" type="password" placeholder="${tHtml("Bearer Token（可选）")}" value="${escapeHtml(bModal.mcpTokenDraft)}" ${saving ? "disabled" : ""} />
@@ -12905,7 +12917,12 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                   ${hasProExtensions() ? `<button class="settings-tab-btn${activeTab === "gateway" ? " active" : ""}" data-brain-tab="gateway" type="button" role="tab" aria-selected="${activeTab === "gateway" ? "true" : "false"}" ${saving ? "disabled" : ""}>${tHtml("API 网关")}</button>` : ""}
                 </div>
               `
-              : ""
+              : `
+                <div class="settings-tabs" role="tablist">
+                  <button class="settings-tab-btn${activeTab === "model" ? " active" : ""}" data-brain-tab="model" type="button" role="tab" aria-selected="${activeTab === "model" ? "true" : "false"}" ${saving ? "disabled" : ""}>${tHtml("模型配置")}</button>
+                  <button class="settings-tab-btn${activeTab === "mcp" ? " active" : ""}" data-brain-tab="mcp" type="button" role="tab" aria-selected="${activeTab === "mcp" ? "true" : "false"}" ${saving ? "disabled" : ""}>${tHtml("MCP 扩展")}</button>
+                </div>
+              `
           }
           <div class="settings-tab-body" role="tabpanel">
             ${activeTab === "computer" ? computerTabHtml : activeTab === "mcp" ? mcpTabHtml : activeTab === "gateway" ? gatewayTabHtml : modelTabHtml}
@@ -16979,7 +16996,13 @@ async function openBrainModal(initialTab: "model" | "computer" | "mcp" | "gatewa
   const defaultBrainId = isDesktop ? BUILTIN_BRAIN_AGENT_ID : MOBILE_BRAIN_AGENT_ID;
   const targetModal: Extract<ModalMode, { kind: "brain" }> = {
     kind: "brain",
-    tab: !isDesktop || (!hasProExtensions() && initialTab === "gateway") ? "model" : initialTab,
+    tab: !isDesktop
+      ? initialTab === "mcp"
+        ? "mcp"
+        : "model"
+      : !hasProExtensions() && initialTab === "gateway"
+        ? "model"
+        : initialTab,
     nameDraft: brain?.name ?? (isDesktop ? t("内置大脑") : t("本机内置大脑")),
     baseUrlDraft: brain?.baseUrl ?? "",
     apiKeyDraft: brain?.apiKey ?? "",
@@ -17009,7 +17032,7 @@ async function openBrainModal(initialTab: "model" | "computer" | "mcp" | "gatewa
     localMcpPortDraft: lm?.port ?? 19732,
     localMcpStatus: null,
     mcpNameDraft: "",
-    mcpTransportDraft: "stdio",
+    mcpTransportDraft: isDesktop ? "stdio" : "http",
     mcpCommandDraft: "",
     mcpArgsDraft: "",
     mcpUrlDraft: "",

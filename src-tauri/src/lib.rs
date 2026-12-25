@@ -1,5 +1,6 @@
 #[cfg(desktop)]
 mod browser_bridge;
+mod butler_tools;
 mod desktop_tools;
 mod doc_extract;
 mod extensions;
@@ -2077,15 +2078,7 @@ async fn upsert_mcp_server(
   if webview.label() != "manager" {
     return Err("仅账号管理页可以管理 MCP 扩展".to_string());
   }
-  #[cfg(desktop)]
-  {
-    mgr.upsert_mcp_server(&app, config).await
-  }
-  #[cfg(not(desktop))]
-  {
-    let _ = (app, mgr, config);
-    Err("MCP 扩展仅支持桌面端".to_string())
-  }
+  mgr.upsert_mcp_server(&app, config).await
 }
 
 #[tauri::command]
@@ -2098,15 +2091,7 @@ async fn delete_mcp_server(
   if webview.label() != "manager" {
     return Err("仅账号管理页可以管理 MCP 扩展".to_string());
   }
-  #[cfg(desktop)]
-  {
-    mgr.delete_mcp_server(&app, &id).await
-  }
-  #[cfg(not(desktop))]
-  {
-    let _ = (app, mgr, id);
-    Err("MCP 扩展仅支持桌面端".to_string())
-  }
+  mgr.delete_mcp_server(&app, &id).await
 }
 
 #[tauri::command]
@@ -2118,24 +2103,20 @@ async fn test_mcp_server(
     return Err("仅账号管理页可以测试 MCP 扩展".to_string());
   }
   #[cfg(desktop)]
-  {
-    match mcp_bridge::list_server_tools(&config).await {
-      Ok(tools) => Ok(McpToolTestResult {
-        ok: true,
-        tools,
-        error: None,
-      }),
-      Err(err) => Ok(McpToolTestResult {
-        ok: false,
-        tools: Vec::new(),
-        error: Some(err),
-      }),
-    }
-  }
+  let res = mcp_bridge::list_server_tools(&config).await;
   #[cfg(not(desktop))]
-  {
-    let _ = config;
-    Err("MCP 扩展仅支持桌面端".to_string())
+  let res = butler_tools::test_http_mcp_server(&config).await;
+  match res {
+    Ok(tools) => Ok(McpToolTestResult {
+      ok: true,
+      tools,
+      error: None,
+    }),
+    Err(err) => Ok(McpToolTestResult {
+      ok: false,
+      tools: Vec::new(),
+      error: Some(err),
+    }),
   }
 }
 

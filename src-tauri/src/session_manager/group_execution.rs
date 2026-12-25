@@ -739,6 +739,27 @@ impl SessionManager {
             .save_group_thread_url_binding(app, group_id, member_key, new_thread_url)
             .await;
         }
+        // If global auto-approve is enabled and Muse emits a trailing empty approval card
+        // after already producing a substantive reply (e.g. roll-call ack), finalize as Done.
+        if self.auto_approve.load(Ordering::SeqCst)
+          && member_key.provider_id.is_muse()
+          && approval.approval_id.trim().is_empty()
+          && !partial_text.trim().is_empty()
+        {
+          let clean_text = partial_text.trim().to_string();
+          self
+            .update_group_message_state(
+              app,
+              group_id,
+              msg_id,
+              GroupReplyStatus::Done,
+              Some(clean_text.clone()),
+              Some(None),
+              true,
+            )
+            .await;
+          return Some(Some(clean_text));
+        }
         let partial_opt = if partial_text.trim().is_empty() {
           None
         } else {
@@ -1601,6 +1622,20 @@ impl SessionManager {
               },
             );
             loop_res
+          } else if crate::butler_tools::should_enable_builtin_butler_tools(agent) {
+            crate::butler_tools::execute_openai_butler_tool_loop(
+              app,
+              self,
+              agent,
+              &system_section,
+              &user_section,
+              &uploads_only,
+              &mcp_servers,
+              |partial| {
+                let _ = prog_tx.send(partial);
+              },
+            )
+            .await
           } else {
             group_transport::execute_openai_api_turn_with_attachments(
               agent,
@@ -1616,17 +1651,33 @@ impl SessionManager {
         }
         #[cfg(not(desktop))]
         {
-          let _ = (&cu_settings, &mcp_servers);
-          group_transport::execute_openai_api_turn_with_attachments(
-            agent,
-            &system_section,
-            &user_section,
-            &uploads_only,
-            |partial| {
-              let _ = prog_tx.send(partial);
-            },
-          )
-          .await
+          let _ = &cu_settings;
+          if crate::butler_tools::should_enable_builtin_butler_tools(agent) {
+            crate::butler_tools::execute_openai_butler_tool_loop(
+              app,
+              self,
+              agent,
+              &system_section,
+              &user_section,
+              &uploads_only,
+              &mcp_servers,
+              |partial| {
+                let _ = prog_tx.send(partial);
+              },
+            )
+            .await
+          } else {
+            group_transport::execute_openai_api_turn_with_attachments(
+              agent,
+              &system_section,
+              &user_section,
+              &uploads_only,
+              |partial| {
+                let _ = prog_tx.send(partial);
+              },
+            )
+            .await
+          }
         }
       }
       ExternalAgentKind::LocalCli => {

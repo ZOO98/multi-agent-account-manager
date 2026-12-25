@@ -917,7 +917,7 @@ fn pick_protocol_auto_approve_decision(
   None
 }
 
-fn pick_muse_auto_approve_decision(approval: &DirectApprovalRequest) -> Option<String> {
+pub(super) fn pick_muse_auto_approve_decision(approval: &DirectApprovalRequest) -> Option<String> {
   pick_protocol_auto_approve_decision(&ProviderId::muse(), approval)
 }
 

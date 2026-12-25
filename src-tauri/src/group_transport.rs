@@ -351,7 +351,7 @@ fn infer_attachment_mime(att: &crate::protocol_client::DirectUploadAttachment) -
   }
 }
 
-fn build_openai_user_content(
+pub(crate) fn build_openai_user_content(
   user_prompt: &str,
   attachments: &[crate::protocol_client::DirectUploadAttachment],
 ) -> Value {

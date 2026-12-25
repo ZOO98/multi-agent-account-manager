@@ -2242,6 +2242,81 @@ impl SessionManager {
             }
           }
           crate::protocol_muse::MuseFollowupEvent::NeedsApproval { approval } => {
+            // Respect global auto-approve in background Muse group watchers so trailing
+            // non-dangerous or empty "Muse 请求授权确认" cards don't interrupt group chats.
+            if mgr.auto_approve.load(Ordering::SeqCst) {
+              if approval.approval_id.trim().is_empty() {
+                continue;
+              }
+              if let Some(decision) = super::pick_muse_auto_approve_decision(&approval) {
+                let mut seen = std::collections::HashSet::new();
+                seen.insert(approval.approval_id.clone());
+                let pick_fn = |req: &DirectApprovalRequest| super::pick_muse_auto_approve_decision(req);
+                let inline_aa = crate::protocol_muse::MuseInlineAutoApprove {
+                  enabled: &mgr.auto_approve,
+                  max_rounds: 6,
+                  pick_decision: &pick_fn,
+                };
+                let res = Box::pin(
+                  crate::protocol_muse::resolve_approval_and_resume_in_session_with_auto_approve(
+                    proxy_url.as_ref(),
+                    &cookie_header,
+                    Some(&clean_sid),
+                    &approval.approval_id,
+                    &decision,
+                    approval.message_revision,
+                    approval.allow_always_scope.as_deref(),
+                    Some(&seen),
+                    None,
+                    Some(&inline_aa),
+                  ),
+                )
+                .await;
+                if let crate::protocol_client::ProtocolOutcome::Ok(reply) = res {
+                  let (clean_text, cached_media) = mgr
+                    .process_reply_text_and_media(
+                      reply.text,
+                      reply.media,
+                      &ProviderId::muse(),
+                      proxy_url.as_ref(),
+                      &cookie_header,
+                    )
+                    .await;
+                  let snap_opt = {
+                    let mut locked = mgr.inner.lock().await;
+                    if let Some(g) = locked.store.group_chats.iter_mut().find(|g| g.id == group_id) {
+                      if let Some(existing) = g.messages.iter_mut().find(|gm| gm.id == initial_msg_id) {
+                        if !clean_text.trim().is_empty() && clean_text.trim() != existing.content.trim() {
+                          existing.content = clean_text;
+                        }
+                        for new_item in cached_media {
+                          let dup = existing.media.iter().any(|em| {
+                            em.local_path.as_ref().zip(new_item.local_path.as_ref()).is_some_and(|(a, b)| a == b)
+                              || (!em.url.is_empty() && em.url == new_item.url)
+                          });
+                          if !dup {
+                            existing.media.push(new_item);
+                          }
+                        }
+                        existing.status = GroupReplyStatus::Done;
+                        existing.error = None;
+                        existing.pending_approval = None;
+                        locked.persist_or_notify(MessageWrites::All);
+                        Some(Self::snapshot_from_locked(&locked))
+                      } else {
+                        None
+                      }
+                    } else {
+                      None
+                    }
+                  };
+                  if let Some(snap) = snap_opt {
+                    mgr.emit_snapshot(&app_h, &snap);
+                  }
+                }
+                continue;
+              }
+            }
             mgr
               .update_group_message_approval_state(
                 &app_h,

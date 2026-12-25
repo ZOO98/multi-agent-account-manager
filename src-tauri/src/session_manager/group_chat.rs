@@ -940,7 +940,6 @@ impl SessionManager {
     crate::platform::shutdown_prevent_sleep();
   }
 
-  #[cfg(desktop)]
   pub async fn upsert_mcp_server(
     self: &Arc<Self>,
     app: &AppHandle,
@@ -964,8 +963,13 @@ impl SessionManager {
       .filter(|a| !a.is_empty())
       .collect();
     match cfg.transport {
-      crate::storage::McpTransportKind::Stdio if cfg.command.is_empty() => {
-        return Err("Stdio MCP 需要填写启动命令".to_string());
+      crate::storage::McpTransportKind::Stdio => {
+        #[cfg(not(desktop))]
+        return Err("移动端仅支持远程 HTTP MCP，不支持本地 Stdio 命令".to_string());
+        #[cfg(desktop)]
+        if cfg.command.is_empty() {
+          return Err("Stdio MCP 需要填写启动命令".to_string());
+        }
       }
       crate::storage::McpTransportKind::Http => {
         let parsed = url::Url::parse(&cfg.url).map_err(|_| "MCP HTTP URL 格式无效".to_string())?;
@@ -973,7 +977,6 @@ impl SessionManager {
           return Err("MCP HTTP URL 仅支持 http/https".to_string());
         }
       }
-      _ => {}
     }
     let snap = {
       let mut locked = self.inner.lock().await;
@@ -994,7 +997,6 @@ impl SessionManager {
     Ok(snap)
   }
 
-  #[cfg(desktop)]
   pub async fn delete_mcp_server(
     self: &Arc<Self>,
     app: &AppHandle,

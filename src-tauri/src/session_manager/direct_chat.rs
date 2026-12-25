@@ -2037,21 +2037,37 @@ impl SessionManager {
           }
         }
         #[cfg(not(desktop))]
-        let _ = (&cu_settings, &mcp_servers);
+        let _ = &cu_settings;
         let is_brain = crate::storage::is_local_brain_channel_key(channel_key)
           || ext.id == crate::storage::BUILTIN_BRAIN_AGENT_ID
           || ext.id == crate::storage::MOBILE_BRAIN_AGENT_ID;
         let direct_sys = resolve_external_direct_system_prompt(ext, is_brain, false, false);
-        crate::group_transport::execute_openai_api_turn_with_attachments(
-          ext,
-          &direct_sys,
-          prompt_to_send,
-          attachments,
-          move |partial| {
-            let _ = prog_tx.send(partial);
-          },
-        )
-        .await
+        if crate::butler_tools::should_enable_builtin_butler_tools(ext) {
+          crate::butler_tools::execute_openai_butler_tool_loop(
+            app_handle,
+            mgr,
+            ext,
+            &direct_sys,
+            prompt_to_send,
+            attachments,
+            &mcp_servers,
+            move |partial| {
+              let _ = prog_tx.send(partial);
+            },
+          )
+          .await
+        } else {
+          crate::group_transport::execute_openai_api_turn_with_attachments(
+            ext,
+            &direct_sys,
+            prompt_to_send,
+            attachments,
+            move |partial| {
+              let _ = prog_tx.send(partial);
+            },
+          )
+          .await
+        }
       }
       ExternalAgentKind::LocalCli => {
         #[cfg(desktop)]
