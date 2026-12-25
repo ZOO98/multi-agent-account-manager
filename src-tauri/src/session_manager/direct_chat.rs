@@ -5186,7 +5186,7 @@ impl SessionManager {
       if acc.auth_state == AuthState::LoggedOut {
         return Ok(Self::snapshot_from_locked(&locked));
       }
-      let p = Self::resolve_account_direct_proxy_url(&locked, acc);
+      let p = Self::resolve_account_effective_proxy(&locked.store, acc).ok().flatten();
       (p, acc.alias.clone())
     };
     let cookie_header = self
