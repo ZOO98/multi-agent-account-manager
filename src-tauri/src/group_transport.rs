@@ -817,7 +817,7 @@ where
   };
 
   let butler_tools_note = if include_butler_tools {
-    "\n\n[叠号原生控制面与 Studio 工具] 你已原生内置叠号控制面工具（`diehao_list_accounts`、`diehao_list_proxies`、`diehao_test_proxy_pool`、`diehao_check_accounts_proxy_health`、`diehao_set_account_proxy`、`diehao_list_groups`、`diehao_get_group_messages`、`diehao_stop_group`、`diehao_reset_group_thread`、`diehao_update_group_workflow`、`diehao_list_notes`、`diehao_upsert_note`）与创意工作台工具（`diehao_studio_list_projects`、`diehao_studio_create_workflow`、`diehao_studio_run_workflow`、`diehao_studio_get_status`），可直接调用，无需模拟点击叠号界面。"
+    "\n\n[叠号原生控制面与 Studio 工具] 你已原生内置叠号控制面工具（`diehao_list_accounts`、`diehao_list_proxies`、`diehao_test_proxy_pool`、`diehao_check_accounts_proxy_health`、`diehao_set_account_proxy`、`diehao_list_groups`、`diehao_get_group_messages`、`diehao_stop_group`、`diehao_reset_group_thread`、`diehao_update_group_workflow`、`diehao_list_notes`、`diehao_upsert_note`、`diehao_send_file`）与创意工作台工具（`diehao_studio_list_projects`、`diehao_studio_create_workflow`、`diehao_studio_run_workflow`、`diehao_studio_get_status`），可直接调用，无需模拟点击叠号界面。需要把本机文件发给指定 AI 成员或群聊时，直接调用 `diehao_send_file`。"
   } else {
     ""
   };

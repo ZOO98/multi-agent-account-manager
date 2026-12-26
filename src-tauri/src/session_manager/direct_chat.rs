@@ -2112,6 +2112,14 @@ impl SessionManager {
                 let uuid_in = uuid_ap.clone();
                 let mid_in = mid_ap.clone();
                 Box::pin(async move {
+                  // Headless background call (e.g. silent dm_action): no chat bubble can render
+                  // an interactive approval card, so avoid deadlocking until timeout.
+                  if mid_in.trim().is_empty() {
+                    if req.display_hint.as_deref() == Some("步数上限确认") {
+                      return Ok("stop".to_string());
+                    }
+                    return Ok("allow_once".to_string());
+                  }
                   let rx = crate::desktop_tools::register_approval_waiter(
                     req.approval_id.clone(),
                   );
@@ -5304,19 +5312,43 @@ impl SessionManager {
     Ok(snap)
   }
 
+  fn is_internal_diehao_sync_wrapper(text: &str) -> bool {
+    let trimmed = text.trim();
+    const PREFIXES: &[&str] = &[
+      "[隐式临时凭据递送",
+      "[叠号内部直连回执",
+      "[叠号内部静默私信",
+      "[vault_http ",
+      "[vault_inject ",
+      "[笔记本读取结果]",
+      "[本机桌面控制执行结果]",
+      "[本地加密密钥库（隐式托管通道",
+      "[叠号内部静默直连通道（dm_action）]",
+      "[全局笔记本目录]",
+      "[电脑控制协议]",
+    ];
+    PREFIXES.iter().any(|p| trimmed.starts_with(p))
+      || trimmed.contains("[隐式临时凭据递送 — 严禁在回复正文中复述明文]")
+  }
+
   /// Lightweight zero-WebView sync of Muse main web session history (`/chat/history`)
   /// into the local protocol direct chat timeline.
+  /// Also triggers any unexecuted `dm_action` / `vault_action` blocks from the latest
+  /// Muse web reply so users chatting inside Muse's WebView still get live Butler / Vault relay.
   pub async fn sync_muse_direct_history(
-    &self,
+    self: &Arc<Self>,
     app: &AppHandle,
     account_uuid: &str,
   ) -> Result<ManagerSnapshot, String> {
+    static TRIGGERED_WEB_ACTIONS: std::sync::OnceLock<std::sync::Mutex<HashSet<String>>> =
+      std::sync::OnceLock::new();
+
     let norm_uuid = normalize_uuid(account_uuid).ok_or_else(|| "无效的 Muse 账号 ID".to_string())?;
     let key = AccountKey {
       provider_id: ProviderId::muse(),
       uuid: norm_uuid.clone(),
     };
-    let (proxy_url, alias) = {
+    let (proxy_url, timezone, alias, app_data_dir) = {
       let locked = self.inner.lock().await;
       let acc = locked
         .store
@@ -5328,7 +5360,7 @@ impl SessionManager {
         return Ok(Self::snapshot_from_locked(&locked));
       }
       let p = Self::resolve_account_effective_proxy(&locked.store, acc).ok().flatten();
-      (p, acc.alias.clone())
+      (p, acc.timezone.clone(), acc.alias.clone(), locked.app_data_dir.clone())
     };
     let cookie_header = self
       .read_protocol_cookie_header_for_key(app, &key)
@@ -5351,7 +5383,16 @@ impl SessionManager {
       return Ok(self.get_snapshot().await);
     }
 
-    let snap_opt = {
+    let vault_opt = {
+      let vdir = crate::vault_agent::resolve_vault_dir(&app_data_dir);
+      if vdir.join("vault.enc.json").exists() {
+        crate::vault_agent::load_vault(&vdir).ok()
+      } else {
+        None
+      }
+    };
+
+    let (snap_opt, pending_web_action): (Option<ManagerSnapshot>, Option<(String, String, String)>) = {
       let mut locked = self.inner.lock().await;
       let pos = locked
         .store
@@ -5376,20 +5417,30 @@ impl SessionManager {
         });
       let chat = &mut locked.store.cue_direct_chats[pos];
       let mut added_msgs: Vec<GroupChatMessage> = Vec::new();
+      let mut added_ids: HashSet<String> = HashSet::new();
       for rm in remote_msgs {
         let trimmed = rm.content.trim();
         if trimmed.is_empty() {
           continue;
         }
-        // Skip internal Diehao system/vault/note prompt wrappers if echoed back
-        let clean_prefix: String = trimmed.chars().take(80).collect();
+        // Skip internal Diehao system/vault/dm/note prompt wrappers so ephemeral injected secrets
+        // or internal relay receipts are never mirrored back into local chat history.
+        if rm.role == "user" && Self::is_internal_diehao_sync_wrapper(trimmed) {
+          continue;
+        }
+        let safe_content = if let Some(ref vstore) = vault_opt {
+          crate::vault_agent::scrub_secrets(trimmed, vstore, &[])
+        } else {
+          trimmed.to_string()
+        };
+        let clean_prefix: String = safe_content.chars().take(80).collect();
         let dup = chat.messages.iter().any(|existing| {
           existing.remote_id.as_deref() == Some(rm.remote_id.as_str())
             || (existing.role == rm.role && {
               let ex_trim = existing.content.trim();
-              ex_trim == trimmed
+              ex_trim == safe_content
                 || (clean_prefix.len() >= 18
-                  && (ex_trim.ends_with(trimmed) || trimmed.ends_with(ex_trim)))
+                  && (ex_trim.ends_with(&safe_content) || safe_content.ends_with(ex_trim)))
             })
         });
         if dup {
@@ -5404,7 +5455,7 @@ impl SessionManager {
           } else {
             "我（网页端）".to_string()
           },
-          content: trimmed.to_string(),
+          content: safe_content,
           created_at_ms: rm.created_at_ms,
           status: GroupReplyStatus::Done,
           targets: Vec::new(),
@@ -5423,13 +5474,53 @@ impl SessionManager {
           reply_to_id: None,
           task: None,
         };
+        added_ids.insert(msg.id.clone());
         chat.messages.push(msg.clone());
         added_msgs.push(msg);
       }
       if added_msgs.is_empty() {
-        None
+        (None, None)
       } else {
         chat.messages.sort_by_key(|m| m.created_at_ms);
+
+        // If the very latest message is a newly synced Muse assistant reply containing
+        // unexecuted `dm_action` or `vault_action` blocks, trigger them automatically once.
+        let mut action_to_run: Option<(String, String, String)> = None;
+        if let Some(last_msg) = chat.messages.last() {
+          if last_msg.role == "assistant" && added_ids.contains(&last_msg.id) {
+            let has_dm = !crate::dm_agent::parse_dm_actions(&last_msg.content).is_empty();
+            let has_vault = !crate::vault_agent::parse_vault_actions(&last_msg.content).is_empty();
+            if has_dm || has_vault {
+              let dedup_key = format!(
+                "{}:{}",
+                norm_uuid,
+                last_msg.remote_id.as_deref().unwrap_or(&last_msg.id)
+              );
+              let guard_set = TRIGGERED_WEB_ACTIONS.get_or_init(|| std::sync::Mutex::new(HashSet::new()));
+              let should_fire = guard_set
+                .lock()
+                .map(|mut s| {
+                  if s.len() > 256 {
+                    s.clear();
+                  }
+                  s.insert(dedup_key)
+                })
+                .unwrap_or(false);
+              if should_fire {
+                let orig_user = chat
+                  .messages
+                  .iter()
+                  .rev()
+                  .skip(1)
+                  .find(|m| m.role == "user")
+                  .map(|m| m.content.clone())
+                  .unwrap_or_default();
+                action_to_run = Some((last_msg.id.clone(), last_msg.content.clone(), orig_user));
+              }
+            }
+          }
+        }
+
         let _ = locked.persist();
         self.mark_store_dirty();
         let webdav_cfg = locked.store.settings.webdav.clone();
@@ -5449,9 +5540,31 @@ impl SessionManager {
             },
           );
         }
-        Some(Self::snapshot_from_locked(&locked))
+        (Some(Self::snapshot_from_locked(&locked)), action_to_run)
       }
     };
+    if let Some((msg_id, raw_reply, orig_user)) = pending_web_action {
+      let mgr_c = Arc::clone(self);
+      let app_c = app.clone();
+      let key_c = key.clone();
+      let proxy_c = proxy_url.clone();
+      let tz_c = timezone.clone();
+      tauri::async_runtime::spawn(async move {
+        mgr_c
+          .handle_direct_reply_note_actions(
+            &app_c,
+            &key_c,
+            &proxy_c,
+            &tz_c,
+            &None,
+            &orig_user,
+            &msg_id,
+            &raw_reply,
+            true,
+          )
+          .await;
+      });
+    }
     if let Some(snap) = snap_opt {
       self.emit_snapshot(app, &snap);
       return Ok(snap);

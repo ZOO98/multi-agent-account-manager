@@ -665,6 +665,18 @@ impl SessionManager {
     followup_opt
   }
 
+  fn resolve_fallback_vault_proxy_locked(store: &AccountsStoreFile) -> Option<Url> {
+    for acc in &store.accounts {
+      if acc.auth_state == AuthState::LoggedOut {
+        continue;
+      }
+      if let Ok(Some(u)) = Self::resolve_account_effective_proxy(store, acc) {
+        return Some(u);
+      }
+    }
+    None
+  }
+
   pub(super) async fn process_ai_note_actions_for_group(
     &self,
     app: &AppHandle,
@@ -677,11 +689,18 @@ impl SessionManager {
     // Also process silent native vault_action blocks in group replies (zero-DSH secret broker).
     let vault_acts = crate::vault_agent::parse_vault_actions(raw_reply);
     if !vault_acts.is_empty() {
-      let app_data_dir = {
+      let (app_data_dir, relay_proxy) = {
         let locked = self.inner.lock().await;
-        locked.app_data_dir.clone()
+        let rp = Self::resolve_fallback_vault_proxy_locked(&locked.store);
+        (locked.app_data_dir.clone(), rp)
       };
-      let v_out = crate::vault_agent::execute_vault_actions(&app_data_dir, &vault_acts, false).await;
+      let v_out = crate::vault_agent::execute_vault_actions(
+        &app_data_dir,
+        &vault_acts,
+        false,
+        relay_proxy.as_ref(),
+      )
+      .await;
       let snap_v = {
         let mut locked = self.inner.lock().await;
         if let Some(msg) = Self::find_message_mut_locked(&mut locked.store, "group", group_id, msg_id) {
@@ -760,7 +779,11 @@ impl SessionManager {
     caller_name: &str,
     orig_user_msg: &str,
     actions: &[crate::dm_agent::DmActionRequest],
-  ) -> (Vec<String>, Option<String>) {
+  ) -> (
+    Vec<String>,
+    Option<String>,
+    Vec<crate::protocol_client::DirectUploadAttachment>,
+  ) {
     enum ResolvedDmTarget {
       Protocol {
         key: AccountKey,
@@ -881,7 +904,7 @@ impl SessionManager {
           Err(err) => return (idx, raw_to, false, err),
         };
         let dm_prompt = format!(
-          "[叠号内部静默私信 · 来自「{from_name}」]\n{msg_body}\n\n（请直接、简洁回复实质进度或执行结果，无需寒暄，且不要再输出 dm_action。）"
+          "[叠号内部静默私信 · 来自「{from_name}」]\n{msg_body}\n\n（请直接、简洁回复实质进度或执行结果，无需寒暄，且不要再输出 dm_action。若对方要求你回传本机文件，可直接调用 `desktop_send_file` 或 `diehao_send_file(alias=\"{from_name}\", file_paths=[...])` 实传文件。）"
         );
         let (ptx, _prx) = tokio::sync::mpsc::unbounded_channel::<String>();
         let fut = async {
@@ -977,9 +1000,56 @@ impl SessionManager {
 
     let mut badges = Vec::with_capacity(ordered.len());
     let mut results = Vec::with_capacity(ordered.len());
+    #[allow(unused_mut)]
+    let mut relay_attachments: Vec<crate::protocol_client::DirectUploadAttachment> = Vec::new();
     for (_, peer_name, ok, reply) in ordered {
       if ok {
-        badges.push(format!("> 🔗 已私下联络「{peer_name}」并拿到回执"));
+        #[cfg(desktop)]
+        {
+          use base64::Engine as _;
+          for (link_name, raw_path) in crate::dm_agent::extract_local_file_links(&reply) {
+            if relay_attachments.len() >= 4 {
+              break;
+            }
+            let p = std::path::Path::new(&raw_path);
+            if !p.is_file() {
+              continue;
+            }
+            if let Ok(meta) = std::fs::metadata(p) {
+              if meta.len() == 0 || meta.len() > 20 * 1024 * 1024 {
+                continue;
+              }
+            }
+            if let Ok(bytes) = std::fs::read(p) {
+              let file_name = if !link_name.is_empty() {
+                link_name
+              } else {
+                p.file_name()
+                  .and_then(|s| s.to_str())
+                  .unwrap_or("attachment")
+                  .to_string()
+              };
+              let mime_type = Self::mime_from_cache_filename(&file_name).to_string();
+              let data_base64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+              relay_attachments.push(crate::protocol_client::DirectUploadAttachment {
+                name: file_name,
+                mime_type,
+                data_base64,
+                size: bytes.len(),
+                local_path: Some(raw_path),
+                extracted_text: None,
+              });
+            }
+          }
+        }
+        if relay_attachments.is_empty() {
+          badges.push(format!("> 🔗 已私下联络「{peer_name}」并拿到回执"));
+        } else {
+          badges.push(format!(
+            "> 🔗 已私下联络「{peer_name}」并拿到回执（附带 {} 个文件）",
+            relay_attachments.len()
+          ));
+        }
       } else {
         let short_err: String = reply.chars().take(80).collect();
         badges.push(format!("> ⚠️ 私下联络「{peer_name}」失败：{short_err}"));
@@ -992,7 +1062,7 @@ impl SessionManager {
     } else {
       Some(crate::dm_agent::build_dm_followup_prompt(orig_user_msg, &results))
     };
-    (badges, followup)
+    (badges, followup, relay_attachments)
   }
 
   #[allow(clippy::too_many_arguments)]
@@ -1011,14 +1081,24 @@ impl SessionManager {
     // 1. Native zero-DSH silent Vault channel (`vault_action`: execute HTTP / save / temp inject)
     let vault_acts = crate::vault_agent::parse_vault_actions(raw_reply);
     let mut vault_followup: Option<String> = None;
+    let app_data_dir = {
+      let locked = self.inner.lock().await;
+      locked.app_data_dir.clone()
+    };
     if !vault_acts.is_empty() {
-      let app_data_dir = {
+      let effective_vault_proxy = if proxy_url.is_some() {
+        proxy_url.clone()
+      } else {
         let locked = self.inner.lock().await;
-        locked.app_data_dir.clone()
+        Self::resolve_fallback_vault_proxy_locked(&locked.store)
       };
-      let v_out =
-        crate::vault_agent::execute_vault_actions(&app_data_dir, &vault_acts, allow_read_followup)
-          .await;
+      let v_out = crate::vault_agent::execute_vault_actions(
+        &app_data_dir,
+        &vault_acts,
+        allow_read_followup,
+        effective_vault_proxy.as_ref(),
+      )
+      .await;
       vault_followup = v_out.followup_prompt;
       let target_id = format!("{}:{}", key.provider_id.as_str(), key.uuid);
       let snap_v = {
@@ -1051,11 +1131,40 @@ impl SessionManager {
       if let Some(snap) = snap_v {
         self.emit_snapshot(app, &snap);
       }
+    } else if !allow_read_followup {
+      // Safety net: scrub any accidental secret echo on followup replies (e.g. after vault_action inject).
+      let vdir = crate::vault_agent::resolve_vault_dir(&app_data_dir);
+      if vdir.join("vault.enc.json").exists() {
+        if let Ok(vstore) = crate::vault_agent::load_vault(&vdir) {
+          let target_id = format!("{}:{}", key.provider_id.as_str(), key.uuid);
+          let snap_s = {
+            let mut locked = self.inner.lock().await;
+            if let Some(msg) =
+              Self::find_message_mut_locked(&mut locked.store, "direct", &target_id, assistant_msg_id)
+            {
+              let scrubbed = crate::vault_agent::scrub_secrets(&msg.content, &vstore, &[]);
+              if scrubbed != msg.content {
+                msg.content = scrubbed;
+                locked.persist_or_notify(MessageWrites::Only(assistant_msg_id));
+                Some(Self::snapshot_from_locked(&locked))
+              } else {
+                None
+              }
+            } else {
+              None
+            }
+          };
+          if let Some(snap) = snap_s {
+            self.emit_snapshot(app, &snap);
+          }
+        }
+      }
     }
 
     // 2. Native silent cross-agent DM channel (`dm_action`: consult peers in background)
     let dm_acts = crate::dm_agent::parse_dm_actions(raw_reply);
     let mut dm_followup: Option<String> = None;
+    let mut dm_attachments: Vec<crate::protocol_client::DirectUploadAttachment> = Vec::new();
     if !dm_acts.is_empty() {
       let target_id = format!("{}:{}", key.provider_id.as_str(), key.uuid);
       let caller_name = {
@@ -1087,10 +1196,11 @@ impl SessionManager {
           self.emit_snapshot(app, &snap);
         }
 
-        let (dm_badges, followup_opt) = self
+        let (dm_badges, followup_opt, relay_atts) = self
           .execute_silent_dm_actions(app, key, &caller_name, orig_content, &dm_acts)
           .await;
         dm_followup = followup_opt;
+        dm_attachments = relay_atts;
 
         let done_snap = {
           let mut locked = self.inner.lock().await;
@@ -1233,7 +1343,7 @@ impl SessionManager {
       timezone.clone(),
       external_agent.clone(),
       orig_content.to_string(),
-      Vec::new(),
+      dm_attachments,
       prep.1,
       prep.2,
       Some(followup_prompt),

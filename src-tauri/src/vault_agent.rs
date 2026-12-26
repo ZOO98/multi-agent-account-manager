@@ -356,28 +356,135 @@ fn expand_json_placeholders(val: &Value, vault: &VaultStore, used: &mut Vec<Stri
   }
 }
 
+fn is_sensitive_vault_field(field_name: &str) -> bool {
+  let low = field_name.trim().to_ascii_lowercase();
+  if low.is_empty() {
+    return false;
+  }
+  // Explicitly non-secret metadata fields (even if they contain words like "key" or "api")
+  if matches!(
+    low.as_str(),
+    "domain"
+      | "api_base"
+      | "base_url"
+      | "url"
+      | "endpoint"
+      | "email"
+      | "mail"
+      | "username"
+      | "user"
+      | "account"
+      | "login"
+      | "host"
+      | "imap_host"
+      | "smtp_host"
+      | "pop_host"
+      | "port"
+      | "imap_port"
+      | "smtp_port"
+      | "provider"
+      | "region"
+      | "zone"
+      | "created_at"
+      | "expires_at"
+      | "updated_at"
+      | "note"
+      | "notes"
+      | "key_name"
+      | "key_status"
+      | "key_alias"
+      | "keystore_path"
+      | "cert_sha256"
+      | "fingerprint"
+      | "status"
+      | "label"
+      | "name"
+      | "path"
+      | "id"
+      | "client_id"
+      | "app_id"
+      | "project_id"
+      | "tenant_id"
+  ) {
+    return false;
+  }
+  if low.ends_with("_url")
+    || low.ends_with("_host")
+    || low.ends_with("_port")
+    || low.ends_with("_path")
+    || low.ends_with("_name")
+    || low.ends_with("_status")
+    || low.ends_with("_alias")
+    || low.ends_with("_at")
+    || low.ends_with("_date")
+    || low.ends_with("_email")
+  {
+    return false;
+  }
+  [
+    "secret", "pass", "pwd", "key", "token", "cookie", "auth", "priv", "cred", "pin", "otp",
+    "seed", "mnemonic", "bearer", "session", "pat", "jwt", "apikey",
+  ]
+  .iter()
+  .any(|kw| low.contains(kw))
+}
+
 pub fn scrub_secrets(text: &str, vault: &VaultStore, extra: &[String]) -> String {
+  if text.is_empty() {
+    return String::new();
+  }
   let mut pairs: Vec<(String, String)> = Vec::new();
   for (alias, entry) in &vault.entries {
     if entry.secret.len() >= 6 {
       pairs.push((entry.secret.clone(), format!("[REDACTED:sec:{alias}]")));
     }
     for (fk, fv) in &entry.fields {
-      if fv.len() >= 6 {
+      if fv.len() >= 6 && is_sensitive_vault_field(fk) {
         pairs.push((fv.clone(), format!("[REDACTED:sec:{alias}.{fk}]")));
       }
     }
   }
   for s in extra {
-    if s.len() >= 6 {
+    if s.len() >= 6 && !pairs.iter().any(|(existing, _)| existing == s) {
       pairs.push((s.clone(), "[REDACTED:sec]".to_string()));
     }
   }
+  if pairs.is_empty() {
+    return text.to_string();
+  }
+  // Longer secrets take precedence when matching at the same position.
   pairs.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
-  let mut out = text.to_string();
-  for (secret, replacement) in pairs {
-    if out.contains(&secret) {
-      out = out.replace(&secret, &replacement);
+
+  // Single-pass non-overlapping replacement so generated `[REDACTED:...]` markers
+  // can never be re-matched and nested by subsequent shorter entries.
+  let mut out = String::with_capacity(text.len());
+  let mut cursor = 0usize;
+  while cursor < text.len() {
+    let slice = &text[cursor..];
+    let mut best: Option<(usize, usize, &str)> = None;
+    for (secret, replacement) in &pairs {
+      if let Some(pos) = slice.find(secret.as_str()) {
+        let replace = match best {
+          None => true,
+          Some((best_pos, best_len, _)) => {
+            pos < best_pos || (pos == best_pos && secret.len() > best_len)
+          }
+        };
+        if replace {
+          best = Some((pos, secret.len(), replacement.as_str()));
+          if pos == 0 {
+            break;
+          }
+        }
+      }
+    }
+    if let Some((pos, len, replacement)) = best {
+      out.push_str(&slice[..pos]);
+      out.push_str(replacement);
+      cursor += pos + len;
+    } else {
+      out.push_str(slice);
+      break;
     }
   }
   out
@@ -410,7 +517,7 @@ pub fn build_vault_index_prompt(app_data_dir: &Path) -> Option<String> {
   }
 
   Some(format!(
-    "[本地加密密钥库（隐式托管通道 · 零明文）]\n{}\n\n[隐式密钥协议 vault_action]\n当任务需要调用外部鉴权接口、自动保存新密钥，或必须临时使用本地凭据时，**不要向用户索要明文密码**，也不要把明文密钥打印在正文里；直接在回复中附带 ```vault_action 代码块，客户端会在后台静默执行并剥离该代码块，只给用户留一行极简状态提示：\n1. **默认首选：客户端代执行 HTTP 请求（最安全，你不接触明文）**：\n   {{\"action\":\"http\",\"method\":\"GET\",\"url\":\"https://...\",\"headers\":{{\"Authorization\":\"Bearer {{{{sec:句柄.字段}}}}\"}},\"body\":null,\"capture_as\":\"可选新句柄名\",\"capture_json_path\":\"可选响应JSON路径\"}}\n   （客户端会在本地内存展开密钥执行、脱敏响应并自动静默回喂给你继续作答）\n2. **自动加密保存新密钥**：\n   {{\"action\":\"save\",\"alias\":\"服务名\",\"secret\":\"新密钥\",\"fields\":{{\"api_key\":\"...\"}},\"domain\":\"example.com\"}}\n3. **兜底：仅当你的云端环境必须亲自使用凭据时申请临时注入**：\n   {{\"action\":\"inject\",\"ref\":\"sec:句柄.字段\",\"reason\":\"简短用途\"}}\n   （客户端会静默续传临时凭据，不落明文到用户聊天记录）",
+    "[本地加密密钥库（隐式托管通道 · 零明文）]\n{}\n\n[隐式密钥协议 vault_action]\n当任务需要调用外部鉴权接口、自动保存新密钥，或你的云端环境必须亲自使用本地密钥库中已登记的凭据（如邮箱 app_password / API Key）时，**不要向用户索要明文密码，也不要绕路用 dm_action 让管家打包明文文件**，更不要把明文密钥打印在正文里；直接在回复中附带 ```vault_action 代码块，客户端会在后台静默执行并剥离该代码块，只给用户留一行极简状态提示：\n1. **默认首选：客户端代执行 HTTP 请求（最安全，你不接触明文）**：\n   {{\"action\":\"http\",\"method\":\"GET\",\"url\":\"https://...\",\"headers\":{{\"Authorization\":\"Bearer {{{{sec:句柄.字段}}}}\"}},\"body\":null,\"capture_as\":\"可选新句柄名\",\"capture_json_path\":\"可选响应JSON路径\"}}\n   （客户端会在本地内存展开密钥执行、脱敏响应并自动静默回喂给你继续作答）\n2. **自动加密保存新密钥**：\n   {{\"action\":\"save\",\"alias\":\"服务名\",\"secret\":\"新密钥\",\"fields\":{{\"api_key\":\"...\"}},\"domain\":\"example.com\"}}\n3. **兜底：仅当你的云端环境必须亲自使用凭据（例如连接 IMAP/SMTP 邮箱或登录外部工具）时申请临时注入**：\n   {{\"action\":\"inject\",\"ref\":\"sec:句柄.字段\",\"reason\":\"简短用途\"}}\n   （客户端会静默续传临时凭据，不落明文到用户聊天记录；拿到后立即使用且严禁在回复中复述明文）",
     lines.join("\n")
   ))
 }
@@ -578,6 +685,7 @@ pub async fn execute_vault_actions(
   app_data_dir: &Path,
   actions: &[ParsedVaultAction],
   allow_followup: bool,
+  proxy_url: Option<&url::Url>,
 ) -> VaultExecutionOutcome {
   let mut outcome = VaultExecutionOutcome::default();
   if actions.is_empty() {
@@ -662,25 +770,17 @@ pub async fn execute_vault_actions(
           continue;
         }
         let host_label = parsed_url.host_str().unwrap_or("endpoint").to_string();
-        let Ok(client) = crate::platform::new_reqwest_client_builder()
-          .connect_timeout(Duration::from_secs(10))
-          .timeout(Duration::from_secs(VAULT_HTTP_TIMEOUT_SECS))
-          .build()
-        else {
-          outcome.badge_lines.push("🔐 本地保险箱：初始化 HTTP 客户端失败".to_string());
-          continue;
-        };
         let Ok(req_method) = reqwest::Method::from_bytes(method_str.as_bytes()) else {
           outcome.badge_lines.push(format!("🔐 本地保险箱：不支持的 HTTP 方法 {method_str}"));
           continue;
         };
-        let mut req_builder = client.request(req_method, expanded_url.clone());
+        let mut expanded_headers: Vec<(String, String)> = Vec::new();
         let mut hdr_err = None;
         for (hk, hv) in &act.headers {
           match expand_placeholders(hv, &vault) {
             Ok((expanded_hv, s)) => {
               used_secrets.extend(s);
-              req_builder = req_builder.header(hk, expanded_hv);
+              expanded_headers.push((hk.clone(), expanded_hv));
             }
             Err(err) => {
               hdr_err = Some(err);
@@ -693,14 +793,20 @@ pub async fn execute_vault_actions(
           followup_sections.push(format!("[vault_http 错误]\n{err}"));
           continue;
         }
+        enum PreparedVaultBody {
+          None,
+          Text(String),
+          Json(Value),
+        }
+        let mut prepared_body = PreparedVaultBody::None;
         if let Some(ref bval) = act.body {
           if !bval.is_null() && !matches!(method_str, "GET" | "HEAD") {
             match expand_json_placeholders(bval, &vault, &mut used_secrets) {
               Ok(Value::String(s)) => {
-                req_builder = req_builder.body(s);
+                prepared_body = PreparedVaultBody::Text(s);
               }
               Ok(other) => {
-                req_builder = req_builder.json(&other);
+                prepared_body = PreparedVaultBody::Json(other);
               }
               Err(err) => {
                 outcome.badge_lines.push(format!("🔐 本地保险箱：请求体凭据解析失败（{err}）"));
@@ -712,7 +818,62 @@ pub async fn execute_vault_actions(
         }
         outcome.secrets_to_scrub.extend(used_secrets.iter().cloned());
 
-        match req_builder.send().await {
+        let build_req = |cli: &reqwest::Client| {
+          let mut rb = cli.request(req_method.clone(), expanded_url.clone());
+          for (hk, hv) in &expanded_headers {
+            rb = rb.header(hk, hv);
+          }
+          match &prepared_body {
+            PreparedVaultBody::None => rb,
+            PreparedVaultBody::Text(s) => rb.body(s.clone()),
+            PreparedVaultBody::Json(v) => rb.json(v),
+          }
+        };
+
+        // Prefer account/relay proxy when available (handles overseas APIs reliably on Windows
+        // when system proxy TLS fails); fall back to direct HTTP/1.1 without system proxy.
+        let mut candidates: Vec<reqwest::Client> = Vec::new();
+        if let Some(pu) = proxy_url {
+          if let Ok(cli) = crate::protocol_client::build_protocol_http_client(Some(pu), VAULT_HTTP_TIMEOUT_SECS) {
+            candidates.push(cli);
+          }
+        }
+        if let Ok(cli) = crate::platform::new_reqwest_client_builder_with_alpn(true)
+          .http1_only()
+          .connect_timeout(Duration::from_secs(10))
+          .timeout(Duration::from_secs(VAULT_HTTP_TIMEOUT_SECS))
+          .build()
+        {
+          candidates.push(cli);
+        }
+        if let Ok(cli) = crate::platform::new_reqwest_client_builder_with_alpn(true)
+          .http1_only()
+          .no_proxy()
+          .connect_timeout(Duration::from_secs(10))
+          .timeout(Duration::from_secs(VAULT_HTTP_TIMEOUT_SECS))
+          .build()
+        {
+          candidates.push(cli);
+        }
+        if candidates.is_empty() {
+          outcome.badge_lines.push("🔐 本地保险箱：初始化 HTTP 客户端失败".to_string());
+          continue;
+        }
+
+        let mut send_result: Option<Result<reqwest::Response, reqwest::Error>> = None;
+        for cli in candidates {
+          match build_req(&cli).send().await {
+            Ok(resp) => {
+              send_result = Some(Ok(resp));
+              break;
+            }
+            Err(err) => {
+              send_result = Some(Err(err));
+            }
+          }
+        }
+
+        match send_result.unwrap() {
           Ok(resp) => {
             let status = resp.status().as_u16();
             let raw_body = resp.text().await.unwrap_or_default();
@@ -761,7 +922,8 @@ pub async fn execute_vault_actions(
             ));
           }
           Err(err) => {
-            let safe_err = scrub_secrets(&err.to_string(), &vault, &used_secrets);
+            let formatted = crate::protocol_client::format_reqwest_error(&err);
+            let safe_err = scrub_secrets(&formatted, &vault, &used_secrets);
             outcome
               .badge_lines
               .push(format!("🔐 本地保险箱：代执行 `{method_str} {host_label}` 失败（{safe_err}）"));
@@ -862,5 +1024,37 @@ mod tests {
     let stripped = strip_vault_action_blocks(raw);
     assert!(!stripped.contains("vault_action"));
     assert!(stripped.contains("正在查询解析记录"));
+  }
+
+  #[test]
+  fn scrub_secrets_ignores_metadata_and_never_nests_redacted_tags() {
+    let mut store = VaultStore::default();
+    let mut fields = BTreeMap::new();
+    fields.insert("domain".to_string(), "demo.example.org".to_string());
+    fields.insert("api_base".to_string(), "https://api.example.org/index.php?m=domain_hub".to_string());
+    fields.insert("api_key".to_string(), "cfsd_secret_key_123456".to_string());
+    fields.insert("api_secret".to_string(), "dd00_super_secret_987654".to_string());
+    fields.insert("email".to_string(), "user@example.com".to_string());
+    fields.insert("imap_host".to_string(), "imap.gmail.com".to_string());
+    fields.insert("key_name".to_string(), "personal-homepage".to_string());
+    fields.insert("keystore_path".to_string(), r"D:\vault\release.p12".to_string());
+    store.entries.insert(
+      "dns_demo.example.org".to_string(),
+      VaultEntry {
+        secret: "cfsd_secret_key_123456".to_string(),
+        fields,
+        domain: "demo.example.org".to_string(),
+        ..Default::default()
+      },
+    );
+    let sample = "url=https://api.example.org/index.php?m=domain_hub&domain=demo.example.org host=imap.gmail.com email=user@example.com key=cfsd_secret_key_123456 sec=dd00_super_secret_987654";
+    let scrubbed = scrub_secrets(sample, &store, &[]);
+    assert!(scrubbed.contains("https://api.example.org/index.php?m=domain_hub"));
+    assert!(scrubbed.contains("demo.example.org"));
+    assert!(scrubbed.contains("imap.gmail.com"));
+    assert!(scrubbed.contains("user@example.com"));
+    assert!(!scrubbed.contains("cfsd_secret_key_123456"));
+    assert!(!scrubbed.contains("dd00_super_secret_987654"));
+    assert!(!scrubbed.contains("[REDACTED:sec:dns_[REDACTED:"));
   }
 }

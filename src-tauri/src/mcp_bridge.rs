@@ -1699,12 +1699,21 @@ async fn execute_diehao_mcp_tool(
             .members
             .iter()
             .map(|mk| {
-              let alias = snap
-                .accounts
-                .iter()
-                .find(|a| a.provider_id == mk.provider_id && a.uuid == mk.uuid)
-                .map(|a| a.alias.clone())
-                .unwrap_or_else(|| mk.uuid.clone());
+              let alias = if mk.provider_id.is_external() {
+                snap
+                  .external_agents
+                  .iter()
+                  .find(|e| e.id == mk.uuid)
+                  .map(|e| e.name.clone())
+                  .unwrap_or_else(|| mk.uuid.clone())
+              } else {
+                snap
+                  .accounts
+                  .iter()
+                  .find(|a| a.provider_id == mk.provider_id && a.uuid == mk.uuid)
+                  .map(|a| a.alias.clone())
+                  .unwrap_or_else(|| mk.uuid.clone())
+              };
               json!({
                 "provider_id": mk.provider_id.as_str(),
                 "account_uuid": mk.uuid,

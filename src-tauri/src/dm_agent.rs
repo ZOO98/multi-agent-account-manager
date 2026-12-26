@@ -173,9 +173,36 @@ pub fn build_dm_roster_prompt(store: &AccountsStoreFile, self_key: &AccountKey) 
     ```dm_action\n\
     {{\"to\": \"成员名称\", \"message\": \"你要私下询问或委托执行的具体内容\"}}\n\
     ```\n\
-    规则：普通问答切勿无故调用；发起直连时只需写简短提示语 + `dm_action` 代码块，拿到回传后再汇总最终结论给用户。",
+    规则：普通问答切勿无故调用；发起直连时只需写简短提示语 + `dm_action` 代码块，拿到回传后再汇总最终结论给用户。若需使用本地加密密钥库（`sec:`）中的凭据，优先直接用 `vault_action` 通道，无需绕路让管家打包明文文件。",
     peers.join("\n")
   ))
+}
+
+pub fn extract_local_file_links(text: &str) -> Vec<(String, String)> {
+  let mut out = Vec::new();
+  let mut rest = text;
+  while let Some(open_br) = rest.find('[') {
+    let after_br = &rest[open_br + 1..];
+    let Some(close_br) = after_br.find("](<") else {
+      rest = after_br;
+      continue;
+    };
+    let name = after_br[..close_br].trim();
+    let after_lt = &after_br[close_br + 3..];
+    let Some(close_gt) = after_lt.find(">)") else {
+      rest = after_lt;
+      continue;
+    };
+    let raw_path = after_lt[..close_gt].trim();
+    if !raw_path.is_empty() && !out.iter().any(|(_, p)| p == raw_path) {
+      out.push((name.to_string(), raw_path.to_string()));
+    }
+    rest = &after_lt[close_gt + 2..];
+    if out.len() >= 4 {
+      break;
+    }
+  }
+  out
 }
 
 pub fn build_dm_followup_prompt(
@@ -217,6 +244,13 @@ mod tests {
     assert!(stripped.contains("稍候汇报。"));
     assert!(!stripped.contains("dm_action"));
     assert!(!stripped.contains("今天签到进度如何"));
+
+    let links = extract_local_file_links(
+      "已打包完成：\n[creds.zip](<D:\\tmp\\creds.zip>)\n![preview.png](<D:\\tmp\\preview.png>)",
+    );
+    assert_eq!(links.len(), 2);
+    assert_eq!(links[0], ("creds.zip".to_string(), r"D:\tmp\creds.zip".to_string()));
+    assert_eq!(links[1], ("preview.png".to_string(), r"D:\tmp\preview.png".to_string()));
   }
 
   #[test]

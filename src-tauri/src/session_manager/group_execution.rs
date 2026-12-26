@@ -3932,8 +3932,8 @@ impl SessionManager {
           );
           let watchdog_fut = async {
             let poll_interval = std::time::Duration::from_secs(2);
-            let idle_limit = std::time::Duration::from_secs(90);
-            let hard_limit = std::time::Duration::from_secs(300);
+            let idle_limit = std::time::Duration::from_secs(150);
+            let hard_limit = std::time::Duration::from_secs(480);
             let mut last_progress = tokio::time::Instant::now();
             let mut active_elapsed = std::time::Duration::ZERO;
             let mut last_fp: Option<(GroupReplyStatus, usize, Option<String>, bool)> = None;
@@ -3978,10 +3978,10 @@ impl SessionManager {
                 last_progress = tokio::time::Instant::now();
               }
               if last_progress.elapsed() >= idle_limit {
-                return "响应无进展超时（90秒），已自动跳过以继续汇总".to_string();
+                return "响应无进展超时（150秒），已自动跳过以继续汇总".to_string();
               }
               if active_elapsed >= hard_limit {
-                return "单轮任务执行超时（300秒），已自动跳过以继续汇总".to_string();
+                return "单轮任务执行超时（480秒），已自动跳过以继续汇总".to_string();
               }
             }
           };

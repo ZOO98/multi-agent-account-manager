@@ -3303,6 +3303,37 @@ impl SessionManager {
           mgr_reclaim.reclaim_idle_desktop_webviews(&app_reclaim).await;
         }
       });
+
+      // Lightweight watcher: ONLY when a Muse desktop WebView is actively open, poll its main
+      // history every 15s so `dm_action` / `vault_action` blocks emitted inside Muse's WebView
+      // are executed automatically by Diehao and relayed back without leaving the WebView.
+      let mgr_muse_web = Arc::clone(self);
+      let app_muse_web = app.clone();
+      tauri::async_runtime::spawn(async move {
+        let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(15));
+        interval.tick().await;
+        loop {
+          interval.tick().await;
+          let open_muse_uuids: Vec<String> = {
+            let locked = mgr_muse_web.inner.lock().await;
+            let mut uuids = Vec::new();
+            if let Some(slot) = &locked.active_slot {
+              if slot.account_key.provider_id.is_muse() && !uuids.contains(&slot.account_key.uuid) {
+                uuids.push(slot.account_key.uuid.clone());
+              }
+            }
+            for (k, ..) in &locked.desktop_extra_webviews {
+              if k.provider_id.is_muse() && !uuids.contains(&k.uuid) {
+                uuids.push(k.uuid.clone());
+              }
+            }
+            uuids
+          };
+          for uuid in open_muse_uuids {
+            let _ = mgr_muse_web.sync_muse_direct_history(&app_muse_web, &uuid).await;
+          }
+        }
+      });
     }
 
     let candidate = {

@@ -45,6 +45,7 @@ pub fn is_builtin_control_tool(name: &str) -> bool {
       | "diehao_update_group_workflow"
       | "diehao_list_notes"
       | "diehao_upsert_note"
+      | "diehao_send_file"
       | "diehao_studio_list_projects"
       | "diehao_studio_create_workflow"
       | "diehao_studio_run_workflow"
@@ -217,6 +218,23 @@ pub fn builtin_control_tool_schemas() -> Vec<Value> {
   ];
   #[cfg(desktop)]
   {
+    list.push(tool_schema(
+      "diehao_send_file",
+      "将本机文件（文档/图片/日志/压缩包等，单文件≤50MB，最多6个）发送到叠号群聊或指定 AI 账号。发往群聊时静默投递为可下载文件卡片并同步手机；发往指定账号时直接上传附件到该账号会话中。",
+      json!({
+        "type": "object",
+        "properties": {
+          "file_paths": { "type": "array", "items": { "type": "string" }, "description": "本机文件绝对路径数组（1~6个）。" },
+          "alias": { "type": "string", "description": "可选，目标 AI 账号别名。" },
+          "account_uuid": { "type": "string", "description": "可选，目标 AI 账号 UUID。" },
+          "provider_id": { "type": "string", "description": "可选，目标账号平台（如 muse）。" },
+          "group_id": { "type": "string", "description": "可选，目标群聊 ID。" },
+          "group_name": { "type": "string", "description": "可选，目标群聊名称。" },
+          "caption": { "type": "string", "description": "可选，附带说明文本。" }
+        },
+        "required": ["file_paths"]
+      }),
+    ));
     list.push(tool_schema(
       "diehao_studio_list_projects",
       "列出叠号创意工作台（Studio）的无限画布项目与能力池。",
@@ -566,7 +584,41 @@ pub async fn execute_builtin_control_tool(
       let groups: Vec<Value> = snap
         .group_chats
         .iter()
-        .map(|g| json!({ "group_id": g.id, "name": g.name, "workflow_mode": g.workflow_mode, "member_count": g.members.len() }))
+        .map(|g| {
+          let members: Vec<Value> = g
+            .members
+            .iter()
+            .map(|mk| {
+              let alias = if mk.provider_id.is_external() {
+                snap
+                  .external_agents
+                  .iter()
+                  .find(|e| e.id == mk.uuid)
+                  .map(|e| e.name.clone())
+                  .unwrap_or_else(|| mk.uuid.clone())
+              } else {
+                snap
+                  .accounts
+                  .iter()
+                  .find(|a| a.provider_id == mk.provider_id && a.uuid == mk.uuid)
+                  .map(|a| a.alias.clone())
+                  .unwrap_or_else(|| mk.uuid.clone())
+              };
+              json!({
+                "provider_id": mk.provider_id.as_str(),
+                "account_uuid": mk.uuid,
+                "alias": alias,
+              })
+            })
+            .collect();
+          json!({
+            "group_id": g.id,
+            "name": g.name,
+            "workflow_mode": g.workflow_mode,
+            "member_count": members.len(),
+            "members": members,
+          })
+        })
         .collect();
       Ok(json!({ "count": groups.len(), "groups": groups }))
     }
@@ -650,6 +702,109 @@ pub async fn execute_builtin_control_tool(
       let snap = mgr.upsert_note(app, id, &title, &content, tags, pinned, Some("管家工具")).await?;
       let latest = snap.notes.first().map(|n| json!({ "id": n.id, "title": n.title }));
       Ok(json!({ "ok": true, "note": latest }))
+    }
+    #[cfg(desktop)]
+    "diehao_send_file" => {
+      use base64::Engine as _;
+      let arr = args
+        .get("file_paths")
+        .or_else(|| args.get("attachment_paths"))
+        .and_then(|v| v.as_array())
+        .filter(|a| !a.is_empty())
+        .ok_or_else(|| "缺少必填参数 file_paths（至少提供 1 个本机文件绝对路径）".to_string())?;
+      if arr.len() > 6 {
+        return Err("单次最多发送 6 个文件".to_string());
+      }
+      let mut attachments = Vec::with_capacity(arr.len());
+      for item in arr {
+        let raw_path = item
+          .as_str()
+          .map(str::trim)
+          .filter(|s| !s.is_empty())
+          .ok_or_else(|| "file_paths 中包含空路径".to_string())?;
+        let path = std::path::Path::new(raw_path);
+        if !path.is_file() {
+          return Err(format!("文件不存在或不是普通文件: {raw_path}"));
+        }
+        let meta = std::fs::metadata(path).map_err(|e| format!("读取文件元数据失败: {e}"))?;
+        if meta.len() > 50 * 1024 * 1024 {
+          return Err(format!("文件超过 50MB 上限: {raw_path}"));
+        }
+        let bytes = std::fs::read(path).map_err(|e| format!("读取文件失败: {e}"))?;
+        let name = path
+          .file_name()
+          .and_then(|s| s.to_str())
+          .unwrap_or("attachment")
+          .to_string();
+        let mime_type = SessionManager::mime_from_cache_filename(&name).to_string();
+        let data_base64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        attachments.push(crate::protocol_client::DirectUploadAttachment {
+          name,
+          mime_type,
+          data_base64,
+          size: bytes.len(),
+          local_path: Some(raw_path.to_string()),
+          extracted_text: None,
+        });
+      }
+      let caption = args.get("caption").and_then(|v| v.as_str()).unwrap_or("").trim();
+      let has_group = args.get("group_id").and_then(|v| v.as_str()).is_some_and(|s| !s.trim().is_empty())
+        || args.get("group_name").and_then(|v| v.as_str()).is_some_and(|s| !s.trim().is_empty());
+      let has_account = args.get("account_uuid").and_then(|v| v.as_str()).is_some_and(|s| !s.trim().is_empty())
+        || args.get("alias").and_then(|v| v.as_str()).is_some_and(|s| !s.trim().is_empty())
+        || args.get("provider_id").and_then(|v| v.as_str()).is_some_and(|s| !s.trim().is_empty());
+      if !has_group && !has_account {
+        return Err("请指定目标群聊（group_id/group_name）或目标账号（alias/account_uuid/provider_id）".to_string());
+      }
+      if has_group {
+        let snap = mgr.get_snapshot().await;
+        let group = resolve_group(&snap.group_chats, args)?;
+        let gid = group.id.clone();
+        let gname = group.name.clone();
+        let (msg_id, media) = mgr
+          .deliver_local_files_to_group(app, &gid, "管家", caption, attachments)
+          .await?;
+        Ok(json!({
+          "ok": true,
+          "mode": "group_silent_deliver",
+          "group_id": gid,
+          "group_name": gname,
+          "message_id": msg_id,
+          "file_count": media.len(),
+        }))
+      } else {
+        let snap_before = mgr.get_snapshot().await;
+        let acc = resolve_account(
+          &snap_before.accounts,
+          args.get("account_uuid").and_then(|v| v.as_str()),
+          args.get("alias").and_then(|v| v.as_str()),
+          args.get("provider_id").and_then(|v| v.as_str()),
+        )?
+        .clone();
+        let prompt = if caption.is_empty() {
+          "请查收管家发送的本机文件。".to_string()
+        } else {
+          caption.to_string()
+        };
+        let file_count = attachments.len();
+        mgr
+          .send_direct_message(app, acc.provider_id.as_str(), &acc.uuid, &prompt, Some(attachments))
+          .await?;
+        Ok(json!({
+          "ok": true,
+          "mode": "direct_upload",
+          "account": {
+            "provider_id": acc.provider_id.as_str(),
+            "account_uuid": acc.uuid,
+            "alias": acc.alias,
+          },
+          "file_count": file_count,
+        }))
+      }
+    }
+    #[cfg(not(desktop))]
+    "diehao_send_file" => {
+      Err("本机文件发送工具（diehao_send_file）仅支持桌面端运行".to_string())
     }
     #[cfg(desktop)]
     "diehao_studio_list_projects"
@@ -920,7 +1075,7 @@ where
     format!("，另外已连接 {} 个远程 HTTP MCP 工具（前缀 `mcp__`）", http_mcp_bindings.len())
   };
   let studio_note = if cfg!(desktop) {
-    "、`diehao_studio_list_projects`、`diehao_studio_create_workflow`、`diehao_studio_run_workflow`、`diehao_studio_get_status`"
+    "、`diehao_send_file`、`diehao_studio_list_projects`、`diehao_studio_create_workflow`、`diehao_studio_run_workflow`、`diehao_studio_get_status`"
   } else {
     ""
   };
@@ -1107,7 +1262,7 @@ mod tests {
   fn builtin_butler_tools_schema_count_and_model_gate() {
     let schemas = builtin_control_tool_schemas();
     #[cfg(desktop)]
-    assert_eq!(schemas.len(), 16);
+    assert_eq!(schemas.len(), 17);
     #[cfg(not(desktop))]
     assert_eq!(schemas.len(), 12);
     assert!(schemas.iter().any(|t| t["function"]["name"] == "diehao_set_account_proxy"));
