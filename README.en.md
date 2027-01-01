@@ -1,8 +1,15 @@
-> **⚠️ Important Notice: Personal Testing Repository — Not Recommended for Others**
+> **⚠️ Important Notice: Personal Experimental Repository (Local Client Edition) — Do Not Download**
 >
-> This repository is strictly for **ZOO98's personal testing, experiments, and self-compiled builds**, and is **NOT recommended for other users to download, deploy, or rely on**. It frequently contains untested experimental changes, breaking modifications, and unstable builds.
+> This repository (`ZOO98/multi-agent-account-manager`) is strictly for **ZOO98's personal experiments, testing, and self-compiled builds**. It is **experimental in nature** and **NOT recommended for other users to download, deploy, or rely on**.
 >
-> For a stable and official version of Diehao, please use the upstream repository **[ldjx7/multi-agent-account-manager](https://github.com/ldjx7/multi-agent-account-manager)** by **[@ldjx7](https://github.com/ldjx7)** ([Apache-2.0](./LICENSE)). All upstream code and modifications to upstream files remain under [Apache-2.0](./LICENSE) (see [NOTICE](./NOTICE)); only ZOO98's independent newly added modules carry [MITNC-1.1](./LICENSE-MITNC).
+> **Repository Split (All Experimental — Not Recommended for Download)**:
+> - **Local Client Experiment (this repo)**: [ZOO98/multi-agent-account-manager](https://github.com/ZOO98/multi-agent-account-manager) — Desktop/mobile local build experiment (**do not download**)
+> - **Cloud Edition Experiment (separate repo)**: [ZOO98/diehao-cloud](https://github.com/ZOO98/diehao-cloud) — Headless cloud-architecture experiment (**do not download**)
+> - **DSH Companion Plugin (separate repo)**: [ZOO98/diehao-dsh-plugin](https://github.com/ZOO98/diehao-dsh-plugin) — Personal experimental plugin suite (**do not download**)
+>
+> For a stable and official version of Diehao, please use the upstream repository **[ldjx7/multi-agent-account-manager](https://github.com/ldjx7/multi-agent-account-manager)** by **[@ldjx7](https://github.com/ldjx7)** ([Apache-2.0](./LICENSE)).
+>
+> **Licensing**: All upstream code and modifications to upstream files remain under [Apache-2.0](./LICENSE) (see [NOTICE](./NOTICE)); all independent modules authored by ZOO98 are licensed under **[MITNC-1.1 (MIT + No Capture License)](./LICENSE-MITNC)**.
 
 # Multi-Agent Account Manager (Diehao)
 

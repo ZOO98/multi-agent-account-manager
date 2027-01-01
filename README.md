@@ -1,10 +1,15 @@
-> **⚠️ 重要提示：个人测试仓库，不建议他人使用**
+> **⚠️ 重要提示：个人实验性仓库（叠号本地客户端版），不建议他人下载与使用**
 >
-> 本仓库仅作为 **ZOO98 个人日常测试、实验与自编译用途**，**强烈不建议其他用户下载、部署或用于生产环境**。分支内可能频繁出现未充分测试的实验性改动、破坏性变更或不稳定构建。
+> 本仓库（`ZOO98/multi-agent-account-manager`）仅作为 **ZOO98 个人日常测试、实验与自编译用途**，属于**实验性质**，**强烈不建议其他用户下载、部署或用于生产环境**。分支内可能频繁出现未充分测试的实验性改动、破坏性变更或不稳定构建。
+>
+> **仓库拆分说明（均为实验性质，不建议下载）**：
+> - **本地客户端实验版（本仓库）**：[ZOO98/multi-agent-account-manager](https://github.com/ZOO98/multi-agent-account-manager) — 桌面端 / 移动端本地实验分支，**不建议下载**
+> - **云端实验版（已独立分仓）**：[ZOO98/diehao-cloud](https://github.com/ZOO98/diehao-cloud) — 无头云端架构实验分支，**不建议下载**
+> - **DSH 配套插件（已独立分仓）**：[ZOO98/diehao-dsh-plugin](https://github.com/ZOO98/diehao-dsh-plugin) — 个人实验性配套插件集，**不建议下载**
 >
 > 如需稳定可用的「叠号」，请直接前往原作者 **`@ldjx7`** 的官方仓库 **[ldjx7/multi-agent-account-manager](https://github.com/ldjx7/multi-agent-account-manager)**（[Apache-2.0](./LICENSE)）获取官方版本。完整来源与修改清单见 [NOTICE](./NOTICE)。
 >
-> **个人测试分支说明**：当前包含自用实验模块（Muse 风格分文件内置大脑工作区、跨成员静默直连 `dm_action`、零 DSH 隐式密钥通道 `vault_action`、Muse 网页端协议同步、代理池首字节假死秒切、30 并发指挥官与控制面 MCP 等），配套插件见 [ZOO98/diehao-dsh-plugin](https://github.com/ZOO98/diehao-dsh-plugin)。上游原始代码及对其的修改均严格沿用 [Apache-2.0](./LICENSE)，仅 ZOO98 独立新增模块采用 [MITNC-1.1（MIT + No Capture）](./LICENSE-MITNC)。
+> **开源协议说明**：上游原始代码及对其的修改均严格沿用 [Apache-2.0](./LICENSE)；ZOO98 独立新增模块全部采用 **[MITNC-1.1（MIT + No Capture License，反 Anthropic / No Claude 协议正式版）](./LICENSE-MITNC)**。
 
 # 叠号（Multi-Agent Account Manager）
 
